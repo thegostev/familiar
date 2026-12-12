@@ -1,0 +1,48 @@
+# repos.toml - the only list of repos Familiar may touch.
+# Gates live here, outside every worktree, so the model cannot weaken them.
+# The server also blocks shell commands that name this file.
+#
+# path              local clone (remote "origin" must point to github)
+# github            owner/name on GitHub
+# linear_projects   Linear project slugIds (the hex end of the project URL) that route to this repo
+# checks            name = shell command, run by run_checks; all must pass before a PR opens
+# format            optional, runs after every edit
+# protected         extra paths the model may not change (".github/", ".env", ".secrets" are always protected)
+# max_changed_lines PR size limit, default 400
+#
+# Familiar itself is NOT listed on purpose: it must never edit its own gates.
+# TODO(Alex): confirm each checks command by hand once.
+
+[repos.mowa-trawa]
+path = "~/Documents/Obsidian/Utvikling/1 - Code/MowaTrawa/mowa-trawa"
+github = "thegostev/mowa-trawa"
+linear_projects = ["4f9e6d339153"]          # Polsk læreren agent (Completed - decide where new work goes)
+protected = ["packaging/", "data/", "config.yaml"]
+max_changed_lines = 400
+
+[repos.mowa-trawa.checks]
+check = "make check"                         # Makefile: check = lint + type + test
+
+[repos.spotify-transcriber]
+path = "~/Documents/Obsidian/Utvikling/1 - Code/SpotifyTranscriber/spotify-transcriber"
+github = "thegostev/spotify-transcriber"
+linear_projects = ["bb7ec102f0a0"]          # Spotify podcast transcriber
+protected = ["config.yaml"]
+
+[repos.spotify-transcriber.checks]
+tests = "uv run pytest -q"                   # uv.lock present - confirm
+
+[repos.superwhisper-obsidian-wf]
+path = "~/Documents/Obsidian/Utvikling/1 - Code/SuperwhisperObsidianWF/superwhisper-obsidian-wf"
+github = "thegostev/superwhisper-obsidian-wf"
+linear_projects = []                         # no Linear project: route with label repo:superwhisper-obsidian-wf
+protected = ["venv/", "config.yaml"]
+
+[repos.superwhisper-obsidian-wf.checks]
+tests = "venv/bin/python -m pytest tests/ -q"   # venv is not in git: a fresh worktree has none - confirm
+
+[repos.playwright-wrapper]
+path = "~/Developer/playwright-wrapper"      # real clone, outside the vault; server logs MISSING if absent
+github = "thegostev/playwright-wrapper-by-gostev"
+linear_projects = ["a01a81b2694b"]          # LLM + Playwright for test automation
+# no checks yet: the PR gate does not require them until you add some
