@@ -30,9 +30,9 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
 
 ## Known gaps
 
-- Self-delegated sessions (`creator: null`) are allowed only when `appUser` is Familiar and
-  the issue's parent is in `STATE_DIR/approved-parents.json`. Nothing revokes an old
-  approval automatically.
+- Self-delegated sessions (`creatorId: null`, `appUserId` = Familiar) are allowed only when
+  the issue's parent is in `STATE_DIR/approved-parents.json`. Linear's webhook sends flat
+  ids, not an `appUser` object (LAG-1244). Nothing revokes an old approval automatically.
 - `run_command` blocklist is soft. Stronger isolation = separate macOS user (planned).
 - History in a session file; old worktrees are not cleaned up yet. They now hold
   `.venv`/`node_modules`, so `git worktree remove --force` is needed (ADR 0009).

@@ -263,9 +263,11 @@ def test_wip_pr_size_still_applies_and_suggests_split(srv, state):
 
 # ---------- actor gate: Familiar's own delegation ----------
 
-def session_event(issue_id="child-id", creator=None, app_user="fam-user"):
-    return {"agentSession": {"id": f"s-{issue_id}", "creator": creator,
-                             "appUser": {"id": app_user},
+def session_event(issue_id="child-id", creator_id=None, app_user_id="fam-user"):
+    """Linear's AgentSessionEvent webhook shape: flat ids, no appUser object (LAG-1244)."""
+    return {"appUserId": app_user_id,
+            "agentSession": {"id": f"s-{issue_id}", "creatorId": creator_id,
+                             "appUserId": app_user_id,
                              "issue": {"id": issue_id, "identifier": "LAG-2",
                                        "title": "Sub"}}}
 
@@ -312,7 +314,7 @@ def test_a_different_app_user_is_refused(srv, monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "linear_gql",
                         lambda q, v=None: {"issue": {"id": "child-id", "parent": {"id": "parent-id"}}})
     posted = []
-    ev = session_event(app_user="another-agent")
+    ev = session_event(app_user_id="another-agent")
     assert srv.new_session("s-foreign-app", ev, post=lambda sid, c: posted.append(c)) is False
     assert "only take" in posted[0]["body"]
 
@@ -326,10 +328,22 @@ def test_self_delegation_with_a_creator_id_is_allowed_when_it_is_familiar(srv, m
                         lambda q, v=None: {"issue": {"id": "child-id", "parent": {"id": "parent-id"}}})
     monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
     monkeypatch.setattr(srv, "tool_start_work", lambda st, repo: "Work copy ready")
-    ev = {"agentSession": {"id": "s-cid", "creator": None, "creatorId": "fam-user",
-                           "appUser": {"id": "fam-user"},
-                           "issue": {"id": "child-id", "identifier": "LAG-2", "title": "Sub"}}}
+    ev = session_event(creator_id="fam-user")
     assert srv.new_session("s-cid", ev, post=lambda sid, c: None) is True
+
+
+def test_a_nested_app_user_object_is_still_accepted(srv, monkeypatch, tmp_path):
+    monkeypatch.setattr(srv, "ALLOWED_ACTOR_IDS", {"alex"})
+    monkeypatch.setattr(srv, "APPROVALS_PATH", tmp_path / "approved.json")
+    monkeypatch.setattr(srv, "familiar_user_id", lambda: "fam-user")
+    srv.approve_parent("parent-id", "LAG-1")
+    monkeypatch.setattr(srv, "linear_gql",
+                        lambda q, v=None: {"issue": {"id": "child-id", "parent": {"id": "parent-id"}}})
+    monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
+    monkeypatch.setattr(srv, "tool_start_work", lambda st, repo: "Work copy ready")
+    ev = {"agentSession": {"id": "s-nested", "issue": {"id": "child-id", "identifier": "LAG-2"},
+                           "appUser": {"id": "fam-user"}}}
+    assert srv.new_session("s-nested", ev, post=lambda sid, c: None) is True
 
 
 def test_a_session_with_no_app_user_is_refused(srv, monkeypatch, tmp_path):
@@ -337,7 +351,8 @@ def test_a_session_with_no_app_user_is_refused(srv, monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "APPROVALS_PATH", tmp_path / "approved.json")
     monkeypatch.setattr(srv, "familiar_user_id", lambda: "fam-user")
     ev = session_event()
-    ev["agentSession"].pop("appUser")
+    ev.pop("appUserId")
+    ev["agentSession"].pop("appUserId")
     posted = []
     assert srv.new_session("s-no-app", ev, post=lambda sid, c: posted.append(c)) is False
     assert "only take" in posted[0]["body"]
@@ -348,7 +363,7 @@ def test_other_actors_are_still_refused(srv, monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "APPROVALS_PATH", tmp_path / "approved.json")
     monkeypatch.setattr(srv, "linear_gql", lambda q, v=None: {"issue": {"id": "child-id"}})
     posted = []
-    ev = session_event(creator={"id": "someone"})
+    ev = session_event(creator_id="someone")
     assert srv.new_session("s-other", ev, post=lambda sid, c: posted.append(c)) is False
     assert "only take" in posted[0]["body"]
 
@@ -359,7 +374,7 @@ def test_an_allowlisted_actor_approves_the_ticket_it_delegates(srv, monkeypatch,
     monkeypatch.setattr(srv, "linear_gql", lambda q, v=None: {"issue": {"id": "ticket-9"}})
     monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
     monkeypatch.setattr(srv, "tool_start_work", lambda st, repo: "Work copy ready")
-    ev = {"agentSession": {"id": "s-alex", "creator": {"id": "alex"},
+    ev = {"agentSession": {"id": "s-alex", "creatorId": "alex",
                            "issue": {"id": "ticket-9", "identifier": "LAG-9", "title": "T"}}}
     assert srv.new_session("s-alex", ev, post=lambda sid, c: None) is True
     assert "ticket-9" in json.loads((tmp_path / "approved.json").read_text())

@@ -1373,11 +1373,18 @@ def parent_was_approved(issue_ref):
                 (parent.get("identifier") and parent["identifier"] in approved))
 
 
-def familiar_is_app_user(session):
-    """True when the session's appUser is Familiar's own Linear user (ADR 0007/0012)."""
-    app_user = session.get("appUser")
-    if isinstance(app_user, dict):
-        app_user = app_user.get("id")
+def familiar_is_app_user(event):
+    """True when the session's app user is Familiar's own Linear user (ADR 0007/0012).
+
+    Linear's AgentSessionEvent webhook carries flat ids, not objects: `appUserId` on
+    the event and on `agentSession`, and no `appUser` (spike LAG-1244). Accept the
+    nested object too, for payloads that do carry it.
+    """
+    session = event.get("agentSession") or {}
+    app_user = event.get("appUserId") or session.get("appUserId")
+    if not app_user:
+        nested = session.get("appUser")
+        app_user = nested.get("id") if isinstance(nested, dict) else nested
     return bool(app_user) and app_user == familiar_user_id()
 
 
@@ -1389,16 +1396,19 @@ def new_session(sid, event, post=None):
     who = actor_id(event)
     allowed = not ALLOWED_ACTOR_IDS or who in ALLOWED_ACTOR_IDS
     if ALLOWED_ACTOR_IDS and not allowed:
-        # ADR 0007/0012: Familiar delegating to itself. Linear sends creator null with
-        # appUser Familiar; accept creatorId == Familiar too, in case Linear fills it.
+        # ADR 0007/0012: Familiar delegating to itself. Linear sends creatorId null
+        # with appUserId Familiar (spike LAG-1244); accept creatorId == Familiar too,
+        # in case Linear fills it.
         familiar_id = familiar_user_id()
         self_delegated = bool(familiar_id) and (
             who == familiar_id or
-            (session.get("creator") is None and familiar_is_app_user(session)))
+            (session.get("creator") is None and session.get("creatorId") is None
+             and familiar_is_app_user(event)))
         if self_delegated:
             allowed = parent_was_approved(issue.get("id") or issue.get("identifier"))
         elif not who:
-            log(f"session {sid[:8]}: unknown app user {session.get('appUser')!r}")
+            app_user = event.get("appUserId") or session.get("appUserId")
+            log(f"session {sid[:8]}: unknown app user {app_user!r}")
             post(sid, {"type": "response",
                        "body": "I only take sessions from Alex or Familiar. I did not start."})
             return False
