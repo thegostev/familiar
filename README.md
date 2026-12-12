@@ -1,5 +1,7 @@
 # Familiar - Linear agent on Ollama
 
+<img width="2048" height="2048" alt="Gemini_Generated_Image_kyi764kyi764kyi7" src="https://github.com/user-attachments/assets/d636f67f-708a-48f1-9fae-cb7503256beb" />
+
 Delegate a Linear issue to **Familiar**, or @mention it. It works on a registered repo and opens a **draft** PR.
 You review and merge. It never pushes to `main`.
 
@@ -11,21 +13,7 @@ Linear --webhook--> Tailscale Funnel --> bin/run.sh (launchd) --> server.py :300
   PR gate:     checks pass, diff size, protected paths  ->  gh pr create --draft  ("Fixes LAG-n")
 ```
 
-Docs and decisions live one folder up: `../README.md`, `../docs/adr/`.
-
-## Where things are
-
-| What | Where |
-|---|---|
-| Code (this repo) | `Heim/Heim/agents/familiar - linear/familiar/` |
-| Secrets + settings | `~/.secrets/familiar.env` (0600) - never in the vault |
-| Repo registry + gates | `repos.toml` (here; the model cannot edit it) |
-| Coding rules for the model | `rules.md` |
-| Sessions | `~/Library/Application Support/familiar/sessions/` |
-| Logs | `~/Library/Logs/familiar/` |
-| Work copies | `~/familiar-work/` |
-
-## Run
+## ▶️ Run
 
 ```bash
 bin/migrate.sh --dry-run     # first time: see what will change
@@ -36,7 +24,7 @@ tail -f ~/Library/Logs/familiar/out.log
 
 launchd runs the Python binary directly (macOS privacy blocks a launchd shell from reading `~/Documents`). That one binary needs **Full Disk Access**; `migrate.sh` prints its path. `server.py` exits on any Mac except `FAMILIAR_HOST`, because this folder syncs to other Macs. `bin/run.sh` is for manual runs in Terminal.
 
-## Tools the model has
+## 🛠️ Tools the model has
 
 | Tool | What it does |
 |---|---|
@@ -50,7 +38,7 @@ launchd runs the Python binary directly (macOS privacy blocks a launchd shell fr
 | `load_guide` | Allowlisted SKILL.md from `Heim/claude/skills/` |
 | `ask_user`, `finish` | Question / summary in Linear; loop stops |
 
-## Settings (`~/.secrets/familiar.env`)
+## 📄 Settings (`~/.secrets/familiar.env`)
 
 | Key | Default |
 |---|---|
