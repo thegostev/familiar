@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""setup-worktree <worktree> [--stack S] [--command CMD] [--timeout N] [--dry-run]
+
+Install the repo's dependencies in a fresh work copy. Print one line of short JSON:
+
+  {"stack":"python","ok":true,"dry_run":false,"ignored":[...],
+   "steps":[{"label":"...","cmd":"...","ok":true,"output":""}]}
+
+--dry-run prints the plan and touches nothing. A failed step makes ok false and exits 1.
+"""
+
+import argparse
+import json
+import sys
+
+if sys.version_info < (3, 11):  # noqa: UP036 - the shebang may pick an older python3
+    sys.exit("setup-worktree needs Python 3.11+ (tomllib); run it with the server's Python.")
+
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import stack
+
+
+def emit(payload):
+    print(json.dumps(payload, separators=(",", ":")))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("worktree")
+    parser.add_argument("--stack", choices=sorted(stack.STACK_GUIDES))
+    parser.add_argument("--command", help="shell command from repos.toml, instead of the plan")
+    parser.add_argument("--timeout", type=int, default=stack.DEFAULT_SETUP_TIMEOUT)
+    parser.add_argument("--dry-run", action="store_true", help="print the plan; write and run nothing")
+    args = parser.parse_args()
+    root = Path(args.worktree)
+    try:
+        stack_name = args.stack or stack.detect_stack(root)
+        if not stack_name:
+            emit({"stack": None, "ok": True, "dry_run": args.dry_run,
+                  "ignored": [], "steps": [], "error": "no language marker"})
+            return 0
+        plan = (stack.custom_plan(args.command) if args.command
+                else stack.plan_stack_setup(root, stack_name))
+        if args.dry_run:
+            emit({"stack": stack_name, "ok": True, "dry_run": True,
+                  "ignored": stack.missing_ignores(root),
+                  "steps": [{"label": label, "cmd": " ".join(argv), "ok": None, "output": ""}
+                            for label, argv, _ in plan]})
+            return 0
+        ignored = stack.ensure_worktree_ignores(root)
+        ok, steps = stack.run_plan(root, plan, timeout=args.timeout)
+        emit({"stack": stack_name, "ok": ok, "dry_run": False,
+              "ignored": ignored, "steps": steps})
+        return 0 if ok else 1
+    except Exception as e:  # noqa: BLE001 - always one JSON line, even when the script breaks
+        emit({"stack": None, "ok": False, "dry_run": args.dry_run,
+              "ignored": [], "steps": [], "error": stack.clip(str(e), 800)})
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

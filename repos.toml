@@ -7,6 +7,11 @@
 # linear_projects   Linear project slugIds (the hex end of the project URL) that route to this repo
 # checks            name = shell command, run by run_checks; all must pass before a PR opens
 # format            optional, runs after every edit
+# setup             optional. The server installs dependencies in every fresh work copy:
+#                   Python -> .venv + project/dev extras (or uv sync with uv.lock),
+#                   Node/TS -> the lockfile's package manager, Go -> go mod download.
+#                   Set a shell command here to override that, or false to skip it.
+#                   Checks run with <worktree>/.venv/bin and node_modules/.bin on PATH.
 # protected         extra paths the model may not change (".github/", ".env", ".secrets" are always protected)
 # max_changed_lines PR size limit, default 400
 #
@@ -21,7 +26,7 @@ protected = ["packaging/", "data/", "config.yaml"]
 max_changed_lines = 400
 
 [repos.mowa-trawa.checks]
-check = "make check"                         # Makefile: check = lint + type + test
+check = "make check"                         # Makefile: lint + type + test, uses .venv
 
 [repos.spotify-transcriber]
 path = "~/Documents/Obsidian/Utvikling/1 - Code/SpotifyTranscriber/spotify-transcriber"
@@ -30,7 +35,7 @@ linear_projects = ["bb7ec102f0a0"]          # Spotify podcast transcriber
 protected = ["config.yaml"]
 
 [repos.spotify-transcriber.checks]
-tests = "uv run pytest -q"                   # uv.lock present - confirm
+tests = "uv run pytest -q"                   # setup runs uv sync --frozen (uv.lock)
 
 [repos.superwhisper-obsidian-wf]
 path = "~/Documents/Obsidian/Utvikling/1 - Code/SuperwhisperObsidianWF/superwhisper-obsidian-wf"
@@ -39,7 +44,7 @@ linear_projects = []                         # no Linear project: route with lab
 protected = ["venv/", "config.yaml"]
 
 [repos.superwhisper-obsidian-wf.checks]
-tests = "venv/bin/python -m pytest tests/ -q"   # venv is not in git: a fresh worktree has none - confirm
+tests = "python -m pytest tests/ -q"        # python resolves from .venv/bin (setup)
 
 [repos.playwright-wrapper]
 path = "~/Developer/playwright-wrapper"      # real clone, outside the vault; server logs MISSING if absent

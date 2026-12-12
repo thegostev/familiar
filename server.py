@@ -5,8 +5,10 @@ Flow:
   Linear (delegate / @mention) --webhook--> Tailscale Funnel --> bin/run.sh --> this server (:3000)
   -> start gates (signature, actor, ready-for-agent label)
   -> router picks the repo from repos.toml (repo: label, then Linear project)
-  -> tool loop with Ollama: explore, edit, run checks
+  -> tool loop with Ollama: explore, edit, run checks, compact history when needed
   -> PR gate (checks pass, diff size, protected paths) -> draft PR. You review and merge.
+  -> Budget runs out or the model stops early -> [WIP] draft PR with progress notes.
+     Familiar never asks Alex to continue (ADR 0005, ADR 0008).
 
 Standard library only (Python 3.11+ for tomllib). Run with `bin/run.sh`, or `python3 server.py`.
 Secrets: ~/.secrets/familiar.env (override with FAMILIAR_ENV). Never in this folder.
@@ -17,6 +19,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -29,6 +32,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import stack
+
 HERE = Path(__file__).resolve().parent
 ENV_PATH = Path(os.environ.get("FAMILIAR_ENV", "~/.secrets/familiar.env")).expanduser()
 REGISTRY_PATH = Path(os.environ.get("FAMILIAR_REGISTRY", str(HERE / "repos.toml"))).expanduser()
@@ -37,7 +42,7 @@ LINEAR_API = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"
 READY_LABEL = "ready-for-agent"
 REPO_LABEL_PREFIX = "repo:"
-DEFAULT_PROTECTED = [".github/", ".env", ".secrets"]
+DEFAULT_PROTECTED = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/"]
 RULE_FILES = ["AGENTS.md", "CLAUDE.md"]
 
 
@@ -83,18 +88,29 @@ WEBHOOK_SECRET = cfg("LINEAR_WEBHOOK_SECRET")
 CLIENT_ID = cfg("LINEAR_CLIENT_ID")
 CLIENT_SECRET = cfg("LINEAR_CLIENT_SECRET")
 OLLAMA_URL = cfg("OLLAMA_URL", "http://localhost:11434").rstrip("/")
-OLLAMA_MODEL = cfg("OLLAMA_MODEL", "qwen3.5")
+OLLAMA_MODEL = cfg("OLLAMA_MODEL", "deepseek-v4.1-flash:cloud")
 OLLAMA_API_KEY = cfg("OLLAMA_API_KEY")
-OLLAMA_NUM_CTX = int(cfg("OLLAMA_NUM_CTX", "32768"))
+# Match the cloud model's context window (1,048,576). With 32768, ADR 0005's
+# 70% limit was ~23k tokens, so Compaction fired constantly.
+OLLAMA_NUM_CTX = int(cfg("OLLAMA_NUM_CTX", "1048576"))
 WORK_ROOT = Path(cfg("WORK_ROOT", "~/familiar-work")).expanduser()
 STATE_DIR = Path(cfg("STATE_DIR", "~/Library/Application Support/familiar")).expanduser()
-GUIDES_ROOT = Path(cfg("GUIDES_ROOT", "~/Documents/Obsidian/Heim/claude/skills")).expanduser()
-GUIDES = {g.strip() for g in cfg("GUIDES", "tdd,diagnosing-bugs,pr,codebase-design").split(",") if g.strip()}
+# ADR 0006/0010: Guides live here, not in Heim skills; a Stack guide is injected by
+# language and never loaded by name. `split` joins the allowlist with M4 (Sub-tickets).
+GUIDES_DIR = HERE / "guides"
+GUIDES = {g.strip() for g in cfg("GUIDES", "tdd,debug,heim").split(",") if g.strip()}
 ALLOWED_ACTOR_IDS = {a.strip() for a in cfg("ALLOWED_ACTOR_IDS").split(",") if a.strip()}
-MAX_STEPS = int(cfg("MAX_STEPS", "40"))
-TURN_TIMEOUT = int(cfg("TURN_TIMEOUT", "1800"))
+MAX_STEPS = int(cfg("MAX_STEPS", "150"))
+TURN_TIMEOUT = int(cfg("TURN_TIMEOUT", "7200"))
 CMD_TIMEOUT = int(cfg("CMD_TIMEOUT", "300"))
+SETUP_TIMEOUT = int(cfg("SETUP_TIMEOUT", "600"))
+# ADR 0005: compact when the prompt reaches min(COMPACT_AT, 70% of num_ctx).
+COMPACT_AT = int(cfg("COMPACT_AT", "200000"))
+MAX_COMPACTIONS = int(cfg("MAX_COMPACTIONS", "3"))
+KEEP_TOOL_RESULTS = 6
 SHELL_BIN = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
+# Language detection, dependency setup and worktree ignores live in stack.py, shared with
+# the Scripts in bin/ that start_work runs (ADR 0009).
 
 
 # ---------- registry (repos.toml) ----------
@@ -114,35 +130,55 @@ def load_registry(path=None):
 REGISTRY = load_registry()
 
 
-SYSTEM_PROMPT = """You are Familiar, an AI developer working inside Linear for Alex.
-You get a task from a Linear issue. You work on Alex's git repos using tools.
+# ADR 0010 (M3): a cheap model gets six Guardrails and three questions, no more.
+GUARDRAILS = [
+    "Stay in scope: change only what the Ticket asks; no drive-by refactors.",
+    "Never weaken, skip or delete a test to make a check pass.",
+    "Never invent a result: read the output and report what actually happened.",
+    "Never decide silently: record every unasked decision with record_assumption.",
+    "Call ask_user only for the three cases below; everything else is your decision.",
+    "Keep the diff small. If the work is too large, do the first slice and record the rest.",
+]
+ASK_USER_CASES = [
+    "the Ticket contradicts itself or the code",
+    "access or a secret is missing",
+    "the change would alter public behavior the Ticket did not ask for",
+]
+SYSTEM_PROMPT = f"""You are Familiar, an AI developer working inside Linear for Alex. Alex gives you a Ticket and walks away. Work alone to a draft PR, a [WIP] PR, or one of the three questions below.
 
 How to work:
-1. The server usually starts the work copy for you. If the first tool message says "Work copy ready",
-   do not call start_work. If not, pick the repo from the list below; if unclear, call ask_user.
-2. Read the repo rules in the start_work result and follow them.
-3. Explore before editing: list_files, search, read_file.
-4. Make small, focused changes with replace_in_file (preferred) or write_file.
-5. Call run_checks. Fix every failure. Call run_checks again after each fix.
-6. Call show_diff and check your whole change.
-7. Call open_pull_request with a clear title and a body: what changed, why, how it was tested.
-   It opens a draft PR. It refuses if checks did not pass, if the change is too large,
-   or if you changed a protected path. Then fix the cause or call ask_user.
-8. Call finish with a short summary for Alex (include the PR link).
+1. The server usually starts the work copy. If its message says "Work copy ready", do not call start_work. Follow the repo rules in that message and the Stack guide in this prompt.
+2. Explore with list_files, search, read_file. Edit with replace_in_file (preferred) or write_file.
+3. Run run_checks after every edit; fix the cause. Then show_diff and review the whole change.
+4. Call open_pull_request with a title and a body with exactly these sections:
+   ## What changed
+   ## Why
+   ## How Familiar tested it
+   The server adds ## Assumptions from what you recorded.
+5. Call finish with a short summary and the PR link.
 
-Rules:
-- Never work on main. You cannot push or merge yourself; open_pull_request is the only way to publish.
-- If requirements are unclear or a decision is Alex's to make, call ask_user and stop.
-- Do not invent results. If a command fails, read the output and fix the cause.
-- load_guide gives you a how-to (for example "tdd" or "diagnosing-bugs") when you need one.
-- Be brief in what you write to Alex. Use Markdown."""
+Guardrails:
+{chr(10).join(f"{i}. {g}" for i, g in enumerate(GUARDRAILS, 1))}
+
+Ask with ask_user only when {ASK_USER_CASES[0]}, {ASK_USER_CASES[1]}, or {ASK_USER_CASES[2]}. It posts the question in Linear and ends the run until Alex replies.
+
+Dependencies: add one only when the work needs it; justify it in the PR body.
+Guides: load_guide has "tdd", "debug" and "heim"; follow tdd when tests are possible.
+
+Never work on main. open_pull_request is the only way to publish; you cannot push or merge. If you cannot finish, call finish: the server opens a [WIP] draft PR with your progress notes."""
 
 
-def system_prompt():
+def system_prompt(state=None):
+    """Build the system prompt; a started run also carries its language's Stack guide."""
     repos = "\n".join(f"- {n}: {r.get('github', '')}" for n, r in sorted(REGISTRY.items())) or "- (none)"
     rules = RULES_PATH.read_text().strip() if RULES_PATH.exists() else ""
     text = f"{SYSTEM_PROMPT}\n\nRepos you may work on:\n{repos}"
-    return text + (f"\n\nAlex's coding rules:\n{rules}" if rules else "")
+    if rules:
+        text += f"\n\nAlex's coding rules:\n{rules}"
+    state = state or {}
+    if state.get("stack_guide"):
+        text += f"\n\n## Stack guide ({state.get('stack')}) - follow it\n{state['stack_guide']}"
+    return text
 
 
 state_lock = threading.Lock()
@@ -258,11 +294,11 @@ def post_activity(session_id, content):
         traceback.print_exc()
 
 
-def post_action(sid, action, parameter, result=None):
+def post_action(sid, action, parameter, result=None, post=None):
     content = {"type": "action", "action": action, "parameter": clip(parameter, 300)}
     if result is not None:
         content["result"] = clip(result, 1500)
-    post_activity(sid, content)
+    (post or post_activity)(sid, content)
 
 
 # ---------- start gates + router ----------
@@ -278,7 +314,7 @@ def actor_id(event):
 
 
 def start_gate_and_route(issue_ref):
-    """Return (repo, refusal). repo == "" means: no route, let the model ask."""
+    """Return (repo, refusal). A refusal stops the run before any work starts."""
     issue = (linear_gql(ISSUE_Q, {"id": issue_ref}) or {}).get("issue") or {}
     labels = {n["name"] for n in (issue.get("labels") or {}).get("nodes", [])}
     if READY_LABEL not in labels:
@@ -294,7 +330,10 @@ def start_gate_and_route(issue_ref):
     hits = [n for n, r in REGISTRY.items() if slug and slug in r.get("linear_projects", [])]
     if len(hits) == 1:
         return hits[0], None
-    return "", None
+    known = ", ".join(sorted(REGISTRY)) or "none"
+    return None, ("I did not start: I could not pick a repo. Add a `repo:<name>` label "
+                  f"(known: {known}) or put the issue in a Linear project mapped in repos.toml, "
+                  "then mention me again.")
 
 
 # ---------- Ollama ----------
@@ -333,8 +372,10 @@ def clean_env():
     return {k: v for k, v in os.environ.items() if k not in SECRET_KEYS}
 
 
-def sh(args, cwd, timeout=120):
-    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=clean_env())
+def sh(args, cwd, timeout=120, env=None):
+    full_env = clean_env()
+    full_env.update(env or {})
+    p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=full_env)
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
@@ -372,6 +413,121 @@ def repo_rules(worktree):
     return "\n\n".join(parts)
 
 
+def touch_file(state, rel):
+    """Remember an edited path for compaction and the WIP PR body."""
+    files = state.setdefault("files_touched", [])
+    rel = str(rel)
+    if rel not in files:
+        files.append(rel)
+
+
+def record_action(state, name, param, result):
+    """Keep a short log of what the run did; compaction and WIP notes read it."""
+    actions = state.setdefault("actions", [])
+    actions.append({"tool": name, "param": clip(param or "", 120), "outcome": clip(result or "", 160)})
+    del actions[:-60]
+
+
+# ---------- stack: language, dependencies, guide ----------
+
+SCRIPTS_DIR = HERE / "bin"
+
+
+def run_script(name, *args, timeout=None):
+    """Run one Script from bin/ with the server's Python; return (exit code, output).
+
+    The outer timeout is generous because setup-worktree enforces SETUP_TIMEOUT per step;
+    it is only a guard against a hung Script.
+    """
+    return sh([sys.executable, str(SCRIPTS_DIR / name), *args], HERE,
+              timeout=SETUP_TIMEOUT * 4 + 60 if timeout is None else timeout)
+
+
+def load_guide_text(name):
+    """Read one Familiar Guide from guides/<name>.md; empty when missing."""
+    p = GUIDES_DIR / f"{name}.md"
+    return p.read_text(errors="replace") if p.is_file() else ""
+
+
+def load_stack_guide(name):
+    return load_guide_text(name) if name in stack.STACK_GUIDES else ""
+
+
+def stack_env(state):
+    """Extra environment for commands in the work copy: its tool bins and quiet output."""
+    wt = Path(state["worktree"])
+    bins = [wt / ".venv" / "bin", wt / "venv" / "bin", wt / "node_modules" / ".bin"]
+    present = [str(b) for b in bins if b.is_dir()]
+    env = {"NO_COLOR": "1", "TERM": "dumb"}
+    if present:
+        env["PATH"] = os.pathsep.join(present + [os.environ.get("PATH", "")])
+    return env
+
+
+def refresh_system_prompt(state):
+    """Replace the system message once the Stack guide is known; compaction keeps it."""
+    for message in state.get("messages") or []:
+        if message.get("role") == "system":
+            message["content"] = system_prompt(state)
+            return
+
+
+def setup_report_text(report):
+    """Short human summary of setup-worktree's JSON for Linear and the model."""
+    steps = report.get("steps") or []
+    if not steps:
+        return report.get("error") or f"{report.get('stack') or 'stack'}: nothing to install."
+    lines = []
+    for step in steps:
+        head = f"[{'PASS' if step.get('ok') else 'FAIL'}] {step.get('label', 'step')}"
+        lines.append(head if step.get("ok") else f"{head}\n{clip(step.get('output') or '', 1200)}")
+    return "\n".join(lines)
+
+
+def prepare_stack(state):
+    """M2: run bin/detect-stack, then bin/setup-worktree, and inject the Stack guide."""
+    root = Path(state["worktree"])
+    state["stack"], state["stack_guide"], state["stack_ok"] = None, "", True
+    code, out = run_script("detect-stack", str(root))
+    try:
+        detected = json.loads(out) if out.strip() else {}
+    except json.JSONDecodeError:
+        detected = {}
+    stack_name = detected.get("stack") if isinstance(detected, dict) else None
+    if not stack_name:
+        summary = ("Stack detection failed: " + clip(out, 800) if code != 0 else
+                   "No language marker (go.mod, pyproject.toml/requirements.txt, package.json): "
+                   "no Stack guide and no dependency setup.")
+        state["stack_setup"] = summary
+        refresh_system_prompt(state)
+        return summary
+    state["stack"] = stack_name
+    state["stack_guide"] = clip(load_stack_guide(stack_name), 8000)
+    custom = REGISTRY.get(state.get("repo", ""), {}).get("setup")
+    if custom is False:
+        summary = f"{stack_name}: setup skipped (setup = false in repos.toml)."
+    else:
+        args = ["--stack", stack_name, "--timeout", str(SETUP_TIMEOUT)]
+        if isinstance(custom, str) and custom.strip():
+            args += ["--command", custom]
+        code, out = run_script("setup-worktree", str(root), *args)
+        try:
+            report = json.loads(out) if out.strip() else {}
+        except json.JSONDecodeError:
+            report = {}
+        state["stack_ok"] = code == 0 and bool(report.get("ok"))
+        summary = setup_report_text(report or {"error": clip(out, 800), "stack": stack_name})
+        if not state["stack_ok"]:
+            summary += ("\nSetup failed. Fix the cause with run_command, or record an assumption "
+                        "and continue with what is available.")
+            state["stack_guide"] = ("Setup note: the dependency install did not complete. "
+                                    "Verify the toolchain before trusting a check.\n\n"
+                                    + state["stack_guide"])
+    state["stack_setup"] = summary
+    refresh_system_prompt(state)
+    return summary
+
+
 def tool_start_work(state, repo, **_):
     if state.get("worktree"):
         return f"Already working in {state['repo']} on branch {state['branch']}."
@@ -393,7 +549,11 @@ def tool_start_work(state, repo, **_):
         return f"Could not create work copy: {out}"
     state.update(worktree=str(dest), repo=repo, branch=branch, base=base.split("/", 1)[-1],
                  src=str(src), checks_ok=False)
+    stack.ensure_worktree_ignores(dest)
+    setup = prepare_stack(state)
     msg = f"Work copy ready for {repo} on new branch {branch} (from {base}). Paths are relative to its root."
+    if state.get("stack"):
+        msg += f"\n\nStack: {state['stack']} (guide injected into the system prompt)\n{clip(setup, 6000)}"
     rules = repo_rules(dest)
     return msg + (f"\n\nRepo rules - follow them:\n{rules}" if rules else "")
 
@@ -405,10 +565,11 @@ def need_worktree(state):
 
 def after_edit(state):
     state["checks_ok"] = False
+    state["checks_summary"] = "Checks have not run since the last edit."
     fmt = REGISTRY.get(state.get("repo", ""), {}).get("format")
     if fmt:
         try:
-            sh([SHELL_BIN, "-lc", fmt], state["worktree"], timeout=120)
+            sh([SHELL_BIN, "-lc", fmt], state["worktree"], timeout=120, env=stack_env(state))
         except subprocess.TimeoutExpired:
             log("formatter timed out")
 
@@ -444,10 +605,12 @@ def tool_read_file(state, path, start_line=1, end_line=None, **_):
 def tool_write_file(state, path, content, **_):
     need_worktree(state)
     p = safe_path(state, path)
-    if is_protected(state, p.relative_to(Path(state["worktree"]).resolve())):
-        return f"Blocked: {path} is a protected path for this repo. Call ask_user if it must change."
+    rel = str(p.relative_to(Path(state["worktree"]).resolve()))
+    if is_protected(state, rel):
+        return f"Blocked: {path} is a protected path for this repo. Record the assumption and work around it."
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content)
+    touch_file(state, rel)
     after_edit(state)
     return f"Wrote {path} ({len(content)} chars)."
 
@@ -457,13 +620,15 @@ def tool_replace_in_file(state, path, old, new, **_):
     p = safe_path(state, path)
     if not p.is_file():
         return f"No such file: {path}"
-    if is_protected(state, p.relative_to(Path(state["worktree"]).resolve())):
-        return f"Blocked: {path} is a protected path for this repo. Call ask_user if it must change."
+    rel = str(p.relative_to(Path(state["worktree"]).resolve()))
+    if is_protected(state, rel):
+        return f"Blocked: {path} is a protected path for this repo. Record the assumption and work around it."
     text = p.read_text(errors="replace")
     n = text.count(old)
     if n != 1:
         return f"`old` must appear exactly once in {path}; found {n} times. Add more surrounding lines."
     p.write_text(text.replace(old, new, 1))
+    touch_file(state, rel)
     after_edit(state)
     return f"Replaced 1 block in {path}."
 
@@ -476,7 +641,8 @@ def tool_run_command(state, command, **_):
         if re.search(pat, command):
             return f"Blocked by safety rules ({pat}). Use the dedicated tools instead."
     try:
-        code, out = sh([SHELL_BIN, "-lc", command], state["worktree"], timeout=CMD_TIMEOUT)
+        code, out = sh([SHELL_BIN, "-lc", command], state["worktree"], timeout=CMD_TIMEOUT,
+                       env=stack_env(state))
     except subprocess.TimeoutExpired:
         return f"Timed out after {CMD_TIMEOUT}s."
     return f"exit code {code}\n{clip(out, 8000)}"
@@ -487,17 +653,23 @@ def tool_run_checks(state, **_):
     checks = REGISTRY.get(state["repo"], {}).get("checks", {})
     if not checks:
         state["checks_ok"] = True
+        state["checks_summary"] = "No checks are defined for this repo in repos.toml."
         return "No checks defined for this repo in repos.toml."
-    lines, ok = [], True
+    lines, ok, failed = [], True, []
     for name, cmd in checks.items():
         try:
-            code, out = sh([SHELL_BIN, "-lc", cmd], state["worktree"], timeout=CMD_TIMEOUT)
+            code, out = sh([SHELL_BIN, "-lc", cmd], state["worktree"], timeout=CMD_TIMEOUT,
+                           env=stack_env(state))
         except subprocess.TimeoutExpired:
             code, out = 124, f"timed out after {CMD_TIMEOUT}s"
         ok = ok and code == 0
+        if code != 0:
+            failed.append(name)
         head = f"[{'PASS' if code == 0 else 'FAIL'}] {name}: {cmd}"
         lines.append(head if code == 0 else f"{head}\n{clip(out, 3000)}")
     state["checks_ok"] = ok
+    state["checks_summary"] = (("All checks passed: " + ", ".join(checks)) if ok
+                               else ("Checks failing: " + ", ".join(failed)))
     return "\n".join(lines)
 
 
@@ -509,42 +681,116 @@ def tool_show_diff(state, **_):
 
 
 def tool_load_guide(state, name, **_):
+    # ADR 0010: only method Guides are loadable; Stack guides are injected, never loaded.
     if name not in GUIDES:
         return f"Unknown guide {name!r}. Known: {', '.join(sorted(GUIDES))}"
-    p = GUIDES_ROOT / name / "SKILL.md"
-    return clip(p.read_text(errors="replace"), 8000) if p.is_file() else f"Guide {name} is not installed in Heim."
+    text = load_guide_text(name)
+    return clip(text, 8000) if text else f"Guide {name} is missing from {GUIDES_DIR}."
+
+
+def tool_record_assumption(state, question, decision, **_):
+    """M1: an unasked decision is recorded, never sent as a question."""
+    state.setdefault("assumptions", []).append({"question": question, "decision": decision})
+    return (f"Assumption recorded: {question} -> {decision}. "
+            "It goes under Assumptions in the PR. Continue; do not wait for Alex.")
+
+
+def changed_lines(state):
+    """Stage everything, then return (changed line count, repo-relative paths)."""
+    wt = state["worktree"]
+    sh(["git", "add", "-A"], wt)
+    _, stat = sh(["git", "diff", "--cached", "--shortstat", f"origin/{state['base']}"], wt)
+    total = sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
+    _, names = sh(["git", "diff", "--cached", "--name-only", f"origin/{state['base']}"], wt)
+    return total, [f for f in names.splitlines() if f]
 
 
 def pr_gate(state):
     """Return a refusal string, or None when the PR may open. Limits come from repos.toml."""
     r = REGISTRY.get(state["repo"], {})
-    wt, base = state["worktree"], state["base"]
     if r.get("checks") and not state.get("checks_ok"):
         return "Blocked: run_checks must pass after your last edit. Call run_checks and fix the failures."
-    sh(["git", "add", "-A"], wt)
-    _, stat = sh(["git", "diff", "--cached", "--shortstat", f"origin/{base}"], wt)
-    changed = sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
+    changed, names = changed_lines(state)
     limit = int(r.get("max_changed_lines", 400))
     if changed > limit:
-        return f"Blocked: {changed} changed lines (limit {limit}). Split the work or call ask_user."
-    _, names = sh(["git", "diff", "--cached", "--name-only", f"origin/{base}"], wt)
-    bad = [f for f in names.splitlines() if is_protected(state, f)]
+        return (f"Blocked: {changed} changed lines (limit {limit}). Split the work into smaller changes; "
+                "a WIP PR has the same limit.")
+    bad = [f for f in names if is_protected(state, f)]
     if bad:
-        return f"Blocked: protected paths changed: {', '.join(bad)}. Revert them or call ask_user."
+        return f"Blocked: protected paths changed: {', '.join(bad)}. Revert them; record an assumption if the change cannot be avoided."
     return None
+
+
+PR_SECTIONS = [
+    ("What changed", re.compile(r"^#+\s*what changed\s*$", re.I | re.M)),
+    ("Why", re.compile(r"^#+\s*why\s*$", re.I | re.M)),
+    ("How Familiar tested it", re.compile(r"^#+\s*how (familiar )?tested( it)?\s*$", re.I | re.M)),
+]
+
+
+def body_gate(body):
+    """Every PR body has the same parts; the server adds Assumptions itself."""
+    missing = [name for name, rx in PR_SECTIONS if not rx.search(body or "")]
+    if not missing:
+        return None
+    return ("Blocked: the PR body needs these sections: " + ", ".join(missing) +
+            ". Use exactly:\n## What changed\n...\n\n## Why\n...\n\n## How Familiar tested it\n...")
+
+
+def assumptions_md(state):
+    items = state.get("assumptions") or []
+    if not items:
+        return "None. Familiar made no unasked decisions during this run."
+    return "\n".join(f"- **{a['question']}** -> {a['decision']}" for a in items)
+
+
+def compose_pr_body(state, body, *, wip=False, progress=""):
+    """Attach Assumptions and the footer to a model-written body (or a WIP body)."""
+    issue = state.get("issue") or {}
+    ident = issue.get("identifier", "")
+    parts = [body.rstrip(), "", "## Assumptions", assumptions_md(state)]
+    if progress:
+        parts += ["", "## Progress notes", progress.rstrip()]
+    note = ("Opened by Familiar (Linear agent) as a draft with unfinished work. "
+            "Read the progress notes before merging.") if wip else \
+           "Opened by Familiar (Linear agent) as a draft. Review before merging."
+    parts += ["", "---", note]
+    if ident:
+        parts += ["", f"Fixes {ident}"]
+    return "\n".join(parts)
+
+
+def create_draft_pr(worktree, base, branch, title, body):
+    """Create a draft PR. Return (url, error). Tests replace this function."""
+    code, out = sh(["gh", "pr", "create", "--draft", "--base", base, "--head", branch,
+                    "--title", title, "--body", body], worktree, timeout=120)
+    if code != 0:
+        return None, out
+    return out.strip().splitlines()[-1], ""
+
+
+def edit_draft_pr(worktree, url, title, body):
+    """Replace the body of an existing draft PR (follow-up runs add assumptions)."""
+    code, out = sh(["gh", "pr", "edit", url, "--title", title, "--body", body], worktree, timeout=120)
+    return code == 0, out
 
 
 def tool_open_pull_request(state, title, body, **_):
     need_worktree(state)
-    refusal = pr_gate(state)
+    refusal = body_gate(body) or pr_gate(state)
     if refusal:
         return refusal
     wt = state["worktree"]
+    full_body = compose_pr_body(state, body)
     if state.get("pr_url"):
         sh(["git", "add", "-A"], wt)
         sh(["git", "commit", "-m", title], wt)
         code, out = sh(["git", "push", "origin", state["branch"]], wt, timeout=180)
-        return f"Pushed new commits to the existing PR {state['pr_url']}" if code == 0 else f"Push failed: {out}"
+        if code != 0:
+            return f"Push failed: {out}"
+        ok, err = edit_draft_pr(wt, state["pr_url"], title, full_body)
+        return (f"Pushed new commits to the existing PR {state['pr_url']}" if ok
+                else f"Pushed new commits, but could not update the PR body: {err}")
     sh(["git", "add", "-A"], wt)
     _, email = sh(["git", "config", "user.email"], wt)
     sh(["git", "commit", "-m", title, "--author", f"Familiar <{email or 'familiar@localhost'}>"], wt)
@@ -554,46 +800,116 @@ def tool_open_pull_request(state, title, body, **_):
     code, out = sh(["git", "push", "-u", "origin", state["branch"]], wt, timeout=180)
     if code != 0:
         return f"Push failed: {out}"
-    ident = (state.get("issue") or {}).get("identifier", "")
-    full_body = f"{body}\n\n---\nOpened by Familiar (Linear agent) as a draft. Review before merging.\n\nFixes {ident}"
-    code, out = sh(["gh", "pr", "create", "--draft", "--base", state["base"], "--head", state["branch"],
-                    "--title", title, "--body", full_body], wt, timeout=120)
-    if code != 0:
-        return f"Branch pushed, but PR creation failed: {out}"
-    url = out.strip().splitlines()[-1]
+    url, err = create_draft_pr(wt, state["base"], state["branch"], title, full_body)
+    if not url:
+        return f"Branch pushed, but PR creation failed: {err}"
     state["pr_url"] = url
     return f"Draft PR opened: {url}"
 
 
+def wip_body_parts(state, reason, notes=""):
+    """The three model sections for a WIP PR, plus progress notes."""
+    wt, base = state["worktree"], state["base"]
+    sh(["git", "add", "-A"], wt)
+    _, stat = sh(["git", "diff", "--stat", f"origin/{base}"], wt)
+    issue = state.get("issue") or {}
+    checks = state.get("checks_summary") or "Checks have not run since the last edit."
+    recent = "\n".join(f"- {a['tool']}({a['param']}) -> {a['outcome']}"
+                       for a in (state.get("actions") or [])[-10:]) or "- (no tool calls recorded)"
+    why = f"{issue.get('identifier', '')}: {issue.get('title', '')}"
+    if notes.strip():
+        why += f"\n\n{notes.strip()}"
+    sections = (f"## What changed\n{stat.strip() or '(no file changed)'}\n\n"
+                f"## Why\n{why}\n\n"
+                f"## How Familiar tested it\n{checks}")
+    progress = (f"Stopped because {reason}.\n\nRecent steps:\n{recent}\n\n"
+                "Next: Alex reviews this draft; a reply on the Ticket continues the same "
+                "work copy and this PR.")
+    return sections, progress
+
+
+def open_wip_pr(state, sections, progress, reason):
+    """Commit and push what exists, then open a [WIP] draft PR. Return (url, error)."""
+    if not state.get("worktree"):
+        return None, "there is no work copy yet"
+    wt, base = state["worktree"], state["base"]
+    total, names = changed_lines(state)
+    limit = int(REGISTRY.get(state.get("repo", ""), {}).get("max_changed_lines", 400))
+    bad = [f for f in names if is_protected(state, f)]
+    if bad:
+        return None, f"protected paths changed ({', '.join(bad)}), so no PR was opened"
+    if total > limit:
+        return None, f"the change is {total} lines, over the {limit}-line limit"
+    if state.get("pr_url"):
+        sh(["git", "add", "-A"], wt)
+        sh(["git", "commit", "-m", f"WIP: {reason}"], wt)
+        code, out = sh(["git", "push", "origin", state["branch"]], wt, timeout=180)
+        return (state["pr_url"], "") if code == 0 else (None, f"push failed: {out}")
+    if not names:
+        return None, "no file changed yet"
+    sh(["git", "add", "-A"], wt)
+    sh(["git", "commit", "-m", f"WIP: {reason}"], wt)
+    code, ahead = sh(["git", "rev-list", "--count", f"origin/{base}..HEAD"], wt)
+    if code != 0 or ahead.strip() == "0":
+        return None, "there are no commits to publish"
+    code, out = sh(["git", "push", "-u", "origin", state["branch"]], wt, timeout=180)
+    if code != 0:
+        return None, f"push failed: {out}"
+    issue = state.get("issue") or {}
+    title = f"[WIP] {issue.get('identifier', '')}: {issue.get('title', '')}".strip()
+    body = compose_pr_body(state, sections, wip=True, progress=progress)
+    url, err = create_draft_pr(wt, base, state["branch"], title[:140], body)
+    if not url:
+        return None, f"PR creation failed: {err}"
+    state["pr_url"] = url
+    return url, ""
+
+
+def open_wip(state, reason, notes=""):
+    sections, progress = wip_body_parts(state, reason, notes)
+    return open_wip_pr(state, sections, progress, reason)
+
+
 TOOLS = {
-    "start_work": (tool_start_work, "Create a fresh work copy of a repo on a new branch. Only if the server did not do it.",
-                   {"repo": {"type": "string", "description": "Repo name from the list in the system prompt"}}),
+    "start_work": (tool_start_work, "Create a work copy of a repo on a new branch; skip it when the server already did.",
+                   {"repo": {"type": "string", "description": "Repo name from the system prompt list"}}),
     "list_files": (tool_list_files, "List tracked files under a folder of the work copy.",
-                   {"path": {"type": "string", "description": "Folder, default '.'"}}),
-    "search": (tool_search, "Search the work copy with a regex (git grep).",
-               {"pattern": {"type": "string"}}),
-    "read_file": (tool_read_file, "Read a file with line numbers (up to 800 lines per call).",
-                  {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}),
-    "replace_in_file": (tool_replace_in_file, "Replace one exact block of text in a file. `old` must appear exactly once.",
-                        {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}),
+                   {"path": {"type": "string", "description": "Folder relative to the work copy; default '.'"}}),
+    "search": (tool_search, "Search tracked files with a regex (git grep).",
+               {"pattern": {"type": "string", "description": "Extended regex for git grep"}}),
+    "read_file": (tool_read_file, "Read a file with line numbers; 800 lines per call.",
+                  {"path": {"type": "string", "description": "File relative to the work copy"},
+                   "start_line": {"type": "integer", "description": "First line, 1-based"},
+                   "end_line": {"type": "integer", "description": "Last line, inclusive"}}),
+    "replace_in_file": (tool_replace_in_file, "Replace one exact block; `old` must appear exactly once.",
+                        {"path": {"type": "string", "description": "File relative to the work copy"},
+                         "old": {"type": "string", "description": "Exact text to replace; must occur once"},
+                         "new": {"type": "string", "description": "Replacement text"}}),
     "write_file": (tool_write_file, "Create or fully overwrite a file.",
-                   {"path": {"type": "string"}, "content": {"type": "string"}}),
-    "run_checks": (tool_run_checks, "Run the repo's lint, type and test checks. Must pass before open_pull_request.", {}),
-    "show_diff": (tool_show_diff, "Show your full change compared with the last commit.", {}),
-    "run_command": (tool_run_command, "Run a shell command in the work copy. No push, no sudo. Prefer run_checks for tests.",
-                    {"command": {"type": "string"}}),
-    "open_pull_request": (tool_open_pull_request, "Commit, push the branch and open a draft GitHub PR. Call again to push follow-up commits.",
-                          {"title": {"type": "string"}, "body": {"type": "string"}}),
-    "load_guide": (tool_load_guide, "Load a how-to guide by name, for example 'tdd' or 'diagnosing-bugs'.",
-                   {"name": {"type": "string"}}),
-    "ask_user": (None, "Ask Alex a question in Linear and stop until he replies.",
-                 {"question": {"type": "string"}}),
-    "finish": (None, "End the task with a short summary for Alex (include the PR link).",
-               {"summary": {"type": "string"}}),
+                   {"path": {"type": "string", "description": "File relative to the work copy"},
+                    "content": {"type": "string", "description": "Full file content"}}),
+    "run_checks": (tool_run_checks, "Run the repo's lint, type and test checks; required before a PR.", {}),
+    "show_diff": (tool_show_diff, "Show the full change against the last commit.", {}),
+    "run_command": (tool_run_command, "Run a shell command in the work copy; no push, no sudo.",
+                    {"command": {"type": "string", "description": "Shell command; no push or sudo"}}),
+    "open_pull_request": (tool_open_pull_request, "Commit, push and open a draft PR; call again to update it.",
+                          {"title": {"type": "string", "description": "PR title"},
+                           "body": {"type": "string",
+                                    "description": "Sections: What changed, Why, How Familiar tested it"}}),
+    "load_guide": (tool_load_guide, "Load an allowed how-to: tdd, debug or heim.",
+                   {"name": {"type": "string", "description": "tdd, debug or heim"}}),
+    "record_assumption": (tool_record_assumption, "Record an unasked decision for the PR; never stops the run.",
+                          {"question": {"type": "string", "description": "Decision Alex would otherwise be asked"},
+                           "decision": {"type": "string", "description": "What you decided"}}),
+    "ask_user": (None, "Ask one blocking question in Linear and stop for the reply.",
+                 {"question": {"type": "string", "description": "What blocks you and what you need"}}),
+    "finish": (None, "End with a summary; without a PR the server opens a [WIP] draft.",
+               {"summary": {"type": "string", "description": "Short result and PR link"}}),
 }
 REQUIRED = {"start_work": ["repo"], "search": ["pattern"], "read_file": ["path"], "write_file": ["path", "content"],
             "replace_in_file": ["path", "old", "new"], "run_command": ["command"], "load_guide": ["name"],
-            "open_pull_request": ["title", "body"], "ask_user": ["question"], "finish": ["summary"]}
+            "open_pull_request": ["title", "body"], "record_assumption": ["question", "decision"],
+            "ask_user": ["question"], "finish": ["summary"]}
 TOOL_SPECS = [{"type": "function", "function": {
     "name": name, "description": desc,
     "parameters": {"type": "object", "properties": props, "required": REQUIRED.get(name, [])}}}
@@ -602,26 +918,134 @@ TOOL_SPECS = [{"type": "function", "function": {
 ACTION_LABEL = {"start_work": "Starting work", "list_files": "Listing files", "search": "Searching",
                 "read_file": "Reading", "write_file": "Writing", "replace_in_file": "Editing",
                 "run_checks": "Running checks", "show_diff": "Reviewing diff", "run_command": "Running",
-                "open_pull_request": "Opening PR", "load_guide": "Reading guide"}
+                "open_pull_request": "Opening PR", "load_guide": "Reading guide",
+                "record_assumption": "Recording assumption"}
 SHOW_RESULT = ("run_command", "run_checks", "open_pull_request", "start_work")
 
 
 # ---------- agent loop ----------
 
-def run_loop(sid):
+def compact_at_tokens():
+    """ADR 0005: min(COMPACT_AT, 70% of the model's context window)."""
+    return min(COMPACT_AT, int(OLLAMA_NUM_CTX * 0.7))
+
+
+def estimate_tokens(messages):
+    """Cheap token estimate (chars / 4); no tokenizer in the standard library."""
+    chars = 0
+    for m in messages:
+        chars += len(str(m.get("content") or ""))
+        if m.get("tool_calls"):
+            chars += len(json.dumps(m["tool_calls"]))
+    return chars // 4
+
+
+def compact_history(messages, state, step):
+    """Replace older loop history with one fixed-shape summary (ADR 0005).
+
+    Keeps the system prompt, the Ticket, and the last KEEP_TOOL_RESULTS tool
+    results. The summary shape is fixed: Done / Current state / Next /
+    Assumptions / Files touched, because a free-form summary loses Assumptions.
+    """
+    system = next((m for m in messages if m.get("role") == "system"), None)
+    # Sessions saved before ADR 0005 have no ticket_message; their first user
+    # message is the Ticket from new_session.
+    ticket = state.get("ticket_message") or next(
+        (m for m in messages if m.get("role") == "user"), None)
+    tools = [m for m in messages if m.get("role") == "tool"][-KEEP_TOOL_RESULTS:]
+    actions = state.get("actions") or []
+    done = "\n".join(f"- {a['tool']}({a['param']}) -> {a['outcome']}"
+                     for a in actions[-20:]) or "- (nothing recorded)"
+    files = state.get("files_touched") or []
+    issue = state.get("issue") or {}
+    summary = (
+        f"Summary of earlier work (compacted at step {step}):\n"
+        f"## Done\n{done}\n\n"
+        f"## Current state\n"
+        f"- Ticket: {issue.get('identifier', '')} {issue.get('title', '')}\n"
+        f"- Branch: {state.get('branch', '(none)')}\n"
+        f"- Checks: {state.get('checks_summary') or 'not run since the last edit'}\n\n"
+        f"## Next\nContinue the Ticket from this state. Run checks, then open_pull_request "
+        f"when the work is done.\n\n"
+        f"## Assumptions\n{assumptions_md(state)}\n\n"
+        f"## Files touched\n"
+        + ("\n".join(f"- {f}" for f in files) or "- (none)"))
+    messages[:] = ([system] if system else []) + ([ticket] if ticket else []) + \
+                  [{"role": "user", "content": summary}] + tools
+    state["compactions"] = int(state.get("compactions") or 0) + 1
+    return summary
+
+
+def stop_with_wip(state, sid, post, reason, notes=""):
+    """M1: a run never ends by asking Alex to continue; it ends with a WIP PR or notes."""
+    url, why = None, ""
+    try:
+        if state.get("worktree"):
+            url, why = open_wip(state, reason, notes)
+        else:
+            why = "there is no work copy yet"
+    except Exception:
+        traceback.print_exc()
+        why = "the WIP PR could not be opened"
+    if url:
+        body = f"I stopped because {reason}. Draft WIP PR with progress notes: {url}"
+    else:
+        body = f"I stopped because {reason}. No PR: {why}. Progress notes are in the session log."
+    post(sid, {"type": "response", "body": body})
+
+
+def finish_run(state, sid, post, summary):
+    """Post the model's summary; if no PR exists, open a WIP PR first (M1)."""
+    if not state.get("pr_url"):
+        url, why = None, ""
+        try:
+            url, why = open_wip(state, "the model called finish before opening a PR", summary)
+        except Exception:
+            traceback.print_exc()
+            why = "the WIP PR could not be opened"
+        summary = summary.rstrip()
+        summary += (f"\n\nDraft WIP PR with progress notes: {url}" if url
+                    else f"\n\nNo PR opened: {why}")
+    post(sid, {"type": "response", "body": summary})
+
+
+def run_loop(sid, chat=None, post=None, *, max_steps=None, turn_timeout=None, clock=time.monotonic):
+    """Run the agent loop for one session.
+
+    Seams for tests: `chat(messages, tools)` replaces the model and
+    `post(sid, activity)` replaces Linear. Both default to the real
+    implementations when omitted. `max_steps`, `turn_timeout` and `clock` are
+    the Budget seams; tests drive them instead of sleeping or waiting.
+    """
+    chat = chat or ollama_chat
+    post = post or post_activity
+    max_steps = MAX_STEPS if max_steps is None else max_steps
+    turn_timeout = TURN_TIMEOUT if turn_timeout is None else turn_timeout
     state = sessions[sid]
     msgs = state["messages"]
-    started = time.monotonic()
-    for step in range(MAX_STEPS):
-        if time.monotonic() - started > TURN_TIMEOUT:
-            post_activity(sid, {"type": "response",
-                                "body": f"I stopped after {TURN_TIMEOUT // 60} minutes without finishing. Reply to let me continue."})
+    started = clock()
+    compactions = 0
+    for step in range(max_steps):
+        if clock() - started > turn_timeout:
+            stop_with_wip(state, sid, post, f"the {turn_timeout // 60}-minute Budget ran out")
             return
-        msg = ollama_chat(msgs, TOOL_SPECS)
+        if estimate_tokens(msgs) > compact_at_tokens():
+            if compactions >= MAX_COMPACTIONS:
+                stop_with_wip(state, sid, post, f"history hit the {MAX_COMPACTIONS}-compaction limit")
+                return
+            compact_history(msgs, state, step)
+            compactions += 1
+            post(sid, {"type": "thought",
+                       "body": f"Compacted history ({compactions}/{MAX_COMPACTIONS}) to keep the run in the model's smart zone."})
+        msg = chat(msgs, TOOL_SPECS)
         calls = msg.get("tool_calls") or []
-        msgs.append({"role": "assistant", "content": msg.get("content", ""), **({"tool_calls": calls} if calls else {})})
+        text = msg.get("content") or ""
+        msgs.append({"role": "assistant", "content": text, **({"tool_calls": calls} if calls else {})})
+        if text:
+            state["last_text"] = text
         if not calls:
-            post_activity(sid, {"type": "response", "body": msg.get("content") or "(no answer)"})
+            # A reply with no tool call is a stall. Turn it into a WIP PR (M1).
+            stop_with_wip(state, sid, post, "the model replied without finishing", text)
             return
         for call in calls:
             fn = call.get("function") or {}
@@ -633,12 +1057,18 @@ def run_loop(sid):
                 except json.JSONDecodeError:
                     args = {}
             if name == "ask_user":
-                post_activity(sid, {"type": "elicitation", "body": args.get("question", "I need more information.")})
-                msgs.append({"role": "tool", "tool_name": name, "content": "Question sent. Waiting for Alex's reply."})
+                # ADR 0010: the only question a run may ask; Alex's reply resumes the session.
+                question = (str(args.get("question") or "").strip()
+                            or "I need a decision before I can continue.")
+                log(f"session {sid[:8]}: ask_user -> {clip(question, 100)!r}")
+                state["asked_user"] = question
+                post(sid, {"type": "elicitation", "body": question})
+                msgs.append({"role": "tool", "tool_name": name,
+                             "content": "Question sent. Waiting for Alex's reply."})
                 return
             if name == "finish":
-                post_activity(sid, {"type": "response", "body": args.get("summary", "Done.")})
                 msgs.append({"role": "tool", "tool_name": name, "content": "Finished."})
+                finish_run(state, sid, post, args.get("summary", "Done."))
                 return
             impl = TOOLS.get(name, (None,))[0]
             try:
@@ -647,10 +1077,10 @@ def run_loop(sid):
                 result = f"Error: {e}"
             log(f"session {sid[:8]}: {name}({clip(json.dumps(args), 120)}) -> {clip(result, 100)!r}")
             param = args.get("command") or args.get("path") or args.get("pattern") or args.get("repo") or args.get("title") or args.get("name") or ""
-            post_action(sid, ACTION_LABEL.get(name, name), param, result if name in SHOW_RESULT else None)
+            record_action(state, name, param, result)
+            post_action(sid, ACTION_LABEL.get(name, name), param, result if name in SHOW_RESULT else None, post=post)
             msgs.append({"role": "tool", "tool_name": name, "content": clip(result, 30000)})
-    post_activity(sid, {"type": "response",
-                        "body": f"I stopped after {MAX_STEPS} steps without finishing. Reply to let me continue."})
+    stop_with_wip(state, sid, post, f"the {max_steps}-step Budget ran out")
 
 
 def user_text_from_prompted(event):
@@ -658,34 +1088,38 @@ def user_text_from_prompted(event):
     return (act.get("content") or {}).get("body") or act.get("body") or ""
 
 
-def new_session(sid, event):
+def new_session(sid, event, post=None):
     """Start gates + router. Return True when the loop may run."""
+    post = post or post_activity
     session = event.get("agentSession") or {}
     issue = session.get("issue") or {}
     who = actor_id(event)
     if ALLOWED_ACTOR_IDS and who not in ALLOWED_ACTOR_IDS:
         log(f"session {sid[:8]}: actor {who!r} not allowed")
-        post_activity(sid, {"type": "response", "body": "I only take tasks from Alex. I did not start."})
+        post(sid, {"type": "response", "body": "I only take tasks from Alex. I did not start."})
         return False
     if not ALLOWED_ACTOR_IDS:
         log(f"session {sid[:8]}: ALLOWED_ACTOR_IDS empty - actor gate off (actor={who!r})")
     repo, refusal = start_gate_and_route(issue.get("id") or issue.get("identifier"))
     if refusal:
-        post_activity(sid, {"type": "response", "body": refusal})
+        post(sid, {"type": "response", "body": refusal})
         return False
     context = event.get("promptContext") or (
         f"Issue {issue.get('identifier', '')}: {issue.get('title', '')}\n\n{issue.get('description', '')}")
-    sessions[sid] = {"issue": issue, "messages": [
-        {"role": "system", "content": system_prompt()},
-        {"role": "user", "content": context}]}
+    ticket_message = {"role": "user", "content": context}
+    sessions[sid] = {"issue": issue, "assumptions": [], "actions": [], "files_touched": [],
+                     "ticket_message": ticket_message, "messages": [
+                         {"role": "system", "content": system_prompt()},
+                         dict(ticket_message)]}
     if repo:
         result = tool_start_work(sessions[sid], repo)
-        post_action(sid, ACTION_LABEL["start_work"], repo, result)
+        post_action(sid, ACTION_LABEL["start_work"], repo, result, post=post)
         sessions[sid]["messages"].append({"role": "tool", "tool_name": "start_work", "content": clip(result, 30000)})
     return True
 
 
-def handle_event(event):
+def handle_event(event, chat=None, post=None):
+    post = post or post_activity
     session = event.get("agentSession") or {}
     sid, action = session.get("id"), event.get("action")
     if not sid or action not in ("created", "prompted"):
@@ -693,20 +1127,30 @@ def handle_event(event):
     lock = session_locks.setdefault(sid, threading.Lock())
     with lock:
         try:
-            post_activity(sid, {"type": "thought", "body": "On it - working with the local model..."})
+            post(sid, {"type": "thought", "body": "On it - working..."})
             known = sid in sessions or load_session(sid)
             if action == "created" or not known:
-                if not new_session(sid, event):
+                if not new_session(sid, event, post=post):
                     return
                 if action == "prompted":
                     sessions[sid]["messages"].append({"role": "user", "content": user_text_from_prompted(event)})
             else:
                 sessions[sid]["messages"].append({"role": "user", "content": user_text_from_prompted(event)})
             log(f"session {sid[:8]}: {action} -> {OLLAMA_MODEL}")
-            run_loop(sid)
+            run_loop(sid, chat=chat, post=post)
         except Exception as e:
             traceback.print_exc()
-            post_activity(sid, {"type": "error", "body": f"Familiar failed: {e}"})
+            body = f"Familiar failed: {e}"
+            url, why = None, "no work copy"
+            try:
+                if sid in sessions and sessions[sid].get("worktree"):
+                    url, why = open_wip(sessions[sid], f"an error stopped the run: {e}")
+            except Exception:
+                traceback.print_exc()
+                why = "the WIP PR could not be opened"
+            body += (f"\n\nDraft WIP PR with progress notes: {url}" if url
+                     else f"\n\nNo PR opened: {why}")
+            post(sid, {"type": "error", "body": body})
         finally:
             if sid in sessions:
                 save_session(sid)

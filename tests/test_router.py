@@ -36,9 +36,11 @@ def test_project_routes_to_repo(srv, reg, monkeypatch):
     assert srv.start_gate_and_route("LAG-1") == ("b", None)
 
 
-def test_no_route_lets_model_ask(srv, reg, monkeypatch):
+def test_no_route_refuses_instead_of_asking(srv, reg, monkeypatch):
     monkeypatch.setattr(srv, "linear_gql", gql_with(["ready-for-agent"], "other"))
-    assert srv.start_gate_and_route("LAG-1") == ("", None)
+    repo, refusal = srv.start_gate_and_route("LAG-1")
+    assert repo is None
+    assert "could not pick a repo" in refusal and "repo:<name>" in refusal
 
 
 def test_actor_gate_blocks_others(srv, monkeypatch):

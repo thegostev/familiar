@@ -1,11 +1,11 @@
 - Keep changes small. One issue, one PR.
-- Python: 3.13, type hints on all new functions, pathlib.Path (not os.path), Google-style docstrings on public functions.
-- Constants in UPPER_SNAKE_CASE at module top. argparse for CLIs.
-- Logs: print() with a timestamp, never a bare print.
-- A script that changes files must support --dry-run.
-- Tests: pytest. Write the failing test first, then the code, then refactor.
+- The Stack guide in your system prompt has the language's rules. Follow it. This file has
+  only the rules that hold in every language.
+- Write the failing test first when the repo has a test setup, then the code, then refactor.
 - Test folders mirror the source: tests/unit, tests/integration, tests/contract.
+- A script that changes files must support --dry-run.
 - Never hardcode a key, token or password. Read them from environment variables.
 - File and folder names: never use : [ ] # ^ | \ * " ? < >. Use " - " instead of ":".
-- Do not add a dependency unless the issue asks for it. If you think one is needed, call ask_user.
+- Add a dependency only when the work needs it. Justify it in the PR body; never add one
+  silently.
 - Prefer working code over clever code. Make failures visible in logs.

@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""detect-stack <worktree> [--dry-run]
+
+Print one line of JSON: {"stack": ..., "marker": ..., "guide": ...}.
+Read-only. --dry-run is accepted for the Script convention and changes nothing.
+"""
+
+import argparse
+import json
+import sys
+
+if sys.version_info < (3, 11):  # noqa: UP036 - the shebang may pick an older python3
+    sys.exit("detect-stack needs Python 3.11+ (tomllib); run it with the server's Python.")
+
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import stack
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("worktree")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="read-only; accepted for the Script convention")
+    args = parser.parse_args()
+    stack_name, marker = stack.detect_stack_details(args.worktree)
+    print(json.dumps({
+        "stack": stack_name,
+        "marker": marker,
+        "guide": f"guides/{stack_name}.md" if stack_name else None,
+    }, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
