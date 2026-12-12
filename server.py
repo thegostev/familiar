@@ -4,7 +4,7 @@
 Flow:
   Linear (delegate / @mention) --webhook--> Tailscale Funnel --> bin/run.sh --> this server (:3000)
   -> start gates (signature, actor, ready-for-agent label)
-  -> router picks the repo from repos.toml (repo: label, then Linear project)
+  -> router picks the repo from the shared Registry (repo: label, then Linear project)
   -> tool loop with Ollama: explore, edit, run checks, compact history when needed
   -> PR gate (checks pass, diff size, protected paths) -> draft PR. You review and merge.
   -> Too big for one PR -> up to 5 Sub-tickets, delegated to Familiar (ADR 0007, ADR 0012).
@@ -37,7 +37,9 @@ import stack
 
 HERE = Path(__file__).resolve().parent
 ENV_PATH = Path(os.environ.get("FAMILIAR_ENV", "~/.secrets/familiar.env")).expanduser()
-REGISTRY_PATH = Path(os.environ.get("FAMILIAR_REGISTRY", str(HERE / "repos.toml"))).expanduser()
+# The Registry is shared with Nightly and lives outside both code repos (ADR 0004):
+# Heim/agents/repos.toml. FAMILIAR_REGISTRY in the environment or secrets file overrides.
+_DEFAULT_REGISTRY = HERE.parents[2] / "agents" / "repos.toml" if len(HERE.parents) > 2 else HERE / "repos.toml"
 RULES_PATH = HERE / "rules.md"
 LINEAR_API = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"
@@ -78,6 +80,8 @@ def save_env_values(updates):
 
 
 ENV = load_env()
+REGISTRY_PATH = Path(os.environ.get("FAMILIAR_REGISTRY") or ENV.get("FAMILIAR_REGISTRY")
+                     or str(_DEFAULT_REGISTRY)).expanduser()
 
 
 def cfg(key, default=""):
@@ -134,10 +138,10 @@ SHELL_BIN = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 # the Scripts in bin/ that start_work runs (ADR 0009).
 
 
-# ---------- registry (repos.toml) ----------
+# ---------- registry (shared with Nightly) ----------
 
 def load_registry(path=None):
-    """Load repos.toml. The model never sees or edits this file: gates live here."""
+    """Load the shared Registry. The model never sees or edits it: gates live here."""
     p = Path(path or REGISTRY_PATH)
     if not p.exists():
         return {}
@@ -406,14 +410,14 @@ def start_gate_and_route(issue_ref):
             name = lab[len(REPO_LABEL_PREFIX):]
             if name in REGISTRY:
                 return name, None
-            return None, f"Label `{lab}` names a repo that is not in repos.toml. I did not start."
+            return None, f"Label `{lab}` names a repo that is not in the Registry. I did not start."
     slug = (issue.get("project") or {}).get("slugId")
     hits = [n for n, r in REGISTRY.items() if slug and slug in r.get("linear_projects", [])]
     if len(hits) == 1:
         return hits[0], None
     known = ", ".join(sorted(REGISTRY)) or "none"
     return None, ("I did not start: I could not pick a repo. Add a `repo:<name>` label "
-                  f"(known: {known}) or put the issue in a Linear project mapped in repos.toml, "
+                  f"(known: {known}) or put the issue in a Linear project mapped in the Registry, "
                   "then mention me again.")
 
 
@@ -588,7 +592,7 @@ def prepare_stack(state):
     state["stack_guide"] = clip(load_stack_guide(stack_name), 8000)
     custom = REGISTRY.get(state.get("repo", ""), {}).get("setup")
     if custom is False:
-        summary = f"{stack_name}: setup skipped (setup = false in repos.toml)."
+        summary = f"{stack_name}: setup skipped (setup = false in the Registry)."
     else:
         args = ["--stack", stack_name, "--timeout", str(SETUP_TIMEOUT)]
         if isinstance(custom, str) and custom.strip():
@@ -757,8 +761,8 @@ def tool_run_checks(state, **_):
     checks = REGISTRY.get(state["repo"], {}).get("checks", {})
     if not checks:
         state["checks_ok"] = True
-        state["checks_summary"] = "No checks are defined for this repo in repos.toml."
-        return "No checks defined for this repo in repos.toml."
+        state["checks_summary"] = "No checks are defined for this repo in the Registry."
+        return "No checks defined for this repo in the Registry."
     lines, ok, failed = [], True, []
     for name, cmd in checks.items():
         try:
@@ -922,7 +926,7 @@ def changed_lines(state):
 
 
 def pr_gate(state):
-    """Return a refusal string, or None when the PR may open. Limits come from repos.toml."""
+    """Return a refusal string, or None when the PR may open. Limits come from the Registry."""
     r = REGISTRY.get(state["repo"], {})
     if r.get("checks") and not state.get("checks_ok"):
         return "Blocked: run_checks must pass after your last edit. Call run_checks and fix the failures."
