@@ -109,6 +109,15 @@ The model-facing surface is deliberately small (ADR 0010):
 - Every tool description is one line (≤100 characters) and every parameter has a one-line
   description; `tests/test_prompt.py` enforces both.
 
+## Compaction (M4)
+
+A run compacts when the prompt token count Ollama returns for the last call reaches
+`min(COMPACT_AT, 70% of OLLAMA_NUM_CTX)`. The model writes one summary with five fixed
+sections - Done, Current state, Next, Assumptions, Files touched. A summary missing a
+section is asked for again once, then accepted as is. The server rebuilds the history from
+the system prompt (with the Stack guide), the Ticket, that summary and the last six tool
+results. After three compactions the run opens a `[WIP]` PR (ADR 0005, ADR 0011).
+
 ## 📄 Settings (`~/.secrets/familiar.env`)
 
 | Key | Default |

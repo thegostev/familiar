@@ -158,46 +158,5 @@ def test_happy_path_opens_a_normal_draft_pr_with_the_four_parts(srv, state, harn
     assert h.linear.of("elicitation") == []
 
 
-def test_compaction_keeps_system_ticket_and_last_six_tools(srv, state):
-    ticket = {"role": "user", "content": "Issue LAG-1: Test task"}
-    state.update(ticket_message=ticket, branch="familiar/lag-1", checks_summary="All checks passed: ok",
-                 files_touched=["new.py"], messages=[])
-    msgs = [{"role": "system", "content": "sys"}, ticket,
-            {"role": "assistant", "content": "old work"},
-            *[{"role": "tool", "tool_name": "read_file", "content": f"result {i}"} for i in range(8)]]
-    state["messages"] = msgs
-    srv.compact_history(msgs, state, 7)
-    assert msgs[0] == {"role": "system", "content": "sys"}
-    assert msgs[1] == ticket
-    assert msgs[2]["role"] == "user" and msgs[2]["content"].startswith("Summary of earlier work")
-    assert [m["content"] for m in msgs[3:]] == [f"result {i}" for i in range(2, 8)]
-    for heading in ("## Done", "## Current state", "## Next", "## Assumptions", "## Files touched"):
-        assert heading in msgs[2]["content"]
-    assert "new.py" in msgs[2]["content"]
+# Compaction lives in tests/test_compaction.py (M4, ADR 0011).
 
-
-def test_compaction_posts_a_thought(srv, state, harness, monkeypatch):
-    monkeypatch.setattr(srv, "COMPACT_AT", 1)
-    monkeypatch.setattr(srv, "OLLAMA_NUM_CTX", 1000)
-    state["messages"] = [{"role": "system", "content": "sys"},
-                         {"role": "user", "content": "ticket"}]
-    state["pr_url"] = "https://github.com/x/demo/pull/1"
-    h = harness(tool_reply(call("finish", summary="Done.")))
-    h.run()
-    assert any("Compacted history (1/3)" in (a.get("body") or "") for a in h.linear.of("thought"))
-
-
-def test_three_compactions_open_a_wip_pr(srv, state, harness, monkeypatch):
-    monkeypatch.setattr(srv, "COMPACT_AT", 1)
-    monkeypatch.setattr(srv, "OLLAMA_NUM_CTX", 1000)
-    monkeypatch.setattr(srv, "create_draft_pr", lambda *a: ("https://github.com/x/demo/pull/5", ""))
-    state["messages"] = [{"role": "system", "content": "sys"},
-                         {"role": "user", "content": "ticket"}]
-    h = harness(tool_reply(call("write_file", path="new.py", content="x = 1\n")),
-                tool_reply(call("list_files")),
-                tool_reply(call("list_files")))
-    h.run()
-    body = h.linear.bodies("response")[-1]
-    assert "3-compaction limit" in body
-    assert "https://github.com/x/demo/pull/5" in body
-    assert state["pr_url"] == "https://github.com/x/demo/pull/5"

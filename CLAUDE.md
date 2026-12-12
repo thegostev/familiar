@@ -20,6 +20,8 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
   injected by `prepare_stack` and never loaded by name (ADR 0010).
 - The system prompt holds at most six Guardrails and the three `ask_user` cases. Every tool
   description is one line, at most 100 characters; `tests/test_prompt.py` enforces both.
+- Compaction triggers only on Ollama's `prompt_eval_count`, and its summary is written by
+  the model in the five fixed sections (ADR 0011). Tests live in `tests/test_compaction.py`.
 - Scripts in `bin/` are stdlib-only, print one short JSON line on stdout, take `--dry-run`
   when they change files, and are run by `start_work` through the server's Python.
 
