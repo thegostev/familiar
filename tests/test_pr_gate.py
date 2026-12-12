@@ -90,6 +90,11 @@ def last_author(wt):
                           capture_output=True, text=True).stdout.strip()
 
 
+def last_author_email(wt):
+    return subprocess.run(["git", "log", "-1", "--format=%ae"], cwd=wt,
+                          capture_output=True, text=True).stdout.strip()
+
+
 def test_follow_up_commit_uses_the_familiar_author(srv, state, monkeypatch):
     monkeypatch.setattr(srv, "create_draft_pr", lambda *a: ("https://github.com/x/demo/pull/1", ""))
     monkeypatch.setattr(srv, "edit_draft_pr", lambda *a: (True, ""))
@@ -100,6 +105,15 @@ def test_follow_up_commit_uses_the_familiar_author(srv, state, monkeypatch):
     srv.tool_run_checks(state)
     assert "existing PR" in srv.tool_open_pull_request(state, "t2", GOOD_BODY)
     assert last_author(state["worktree"]) == "Familiar"
+
+
+def test_familiar_commits_use_familiars_own_email_not_alexs(srv, state, monkeypatch):
+    """D5: GitHub links a commit to an account by email, so the email must not be Alex's."""
+    monkeypatch.setattr(srv, "create_draft_pr", lambda *a: ("https://github.com/x/demo/pull/3", ""))
+    srv.tool_write_file(state, "new.py", "x = 1\n")
+    srv.tool_run_checks(state)
+    assert "Draft PR opened" in srv.tool_open_pull_request(state, "t", GOOD_BODY)
+    assert last_author_email(state["worktree"]) == "fam@thegostev.com"
 
 
 def test_wip_commit_uses_the_familiar_author(srv, state, monkeypatch):

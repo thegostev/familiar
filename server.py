@@ -95,6 +95,7 @@ OLLAMA_API_KEY = cfg("OLLAMA_API_KEY")
 # 70% limit was ~23k tokens, so Compaction fired constantly.
 OLLAMA_NUM_CTX = int(cfg("OLLAMA_NUM_CTX", "1048576"))
 WORK_ROOT = Path(cfg("WORK_ROOT", "~/familiar-work")).expanduser()
+FAMILIAR_EMAIL = cfg("FAMILIAR_EMAIL", "fam@thegostev.com")
 STATE_DIR = Path(cfg("STATE_DIR", "~/Library/Application Support/familiar")).expanduser()
 # ADR 0006/0010: Guides live here, not in Heim skills; a Stack guide is injected by
 # language and never loaded by name. `split` joins the allowlist with Sub-tickets (ADR 0012).
@@ -978,9 +979,8 @@ def compose_pr_body(state, body, *, wip=False, progress=""):
 def commit_as_familiar(wt, message):
     """Stage everything and commit with the Familiar author (D5: every commit, not only the first)."""
     sh(["git", "add", "-A"], wt)
-    _, email = sh(["git", "config", "user.email"], wt)
-    return sh(["git", "commit", "-m", message, "--author",
-               f"Familiar <{email or 'familiar@localhost'}>"], wt)
+    # D5: an email not tied to Alex's GitHub account, so commits show as Familiar.
+    return sh(["git", "commit", "-m", message, "--author", f"Familiar <{FAMILIAR_EMAIL}>"], wt)
 
 
 def branch_url(state):
