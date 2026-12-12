@@ -1,7 +1,6 @@
 # Familiar - Linear agent on Ollama
 
 Delegate a Linear issue to **Familiar**, or @mention it. It works on a registered repo and opens a **draft** PR.
-You review and merge. It never pushes to `main`.
 
 <img width="2048" height="2048" alt="Gemini_Generated_Image_kyi764kyi764kyi7" src="https://github.com/user-attachments/assets/d636f67f-708a-48f1-9fae-cb7503256beb" />
 
