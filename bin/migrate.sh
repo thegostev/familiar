@@ -93,7 +93,7 @@ run "load $LABEL" launchctl bootstrap "gui/$(id -u)" "$PLIST"
 # 5. health
 if (( ! DRY )); then
   sleep 4
-  PORT=$(grep -E '^PORT=' "$ENV_NEW" | cut -d= -f2-); PORT=${PORT:-3000}
+  PORT=$(grep -E '^PORT=' "$ENV_NEW" | cut -d= -f2- || true); PORT=${PORT:-3000}
   if curl -fsS "http://127.0.0.1:$PORT/" >/dev/null; then
     say "OK   Familiar answers on :$PORT"
   else
