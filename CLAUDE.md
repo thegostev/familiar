@@ -8,11 +8,11 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
 
 - Keep `server.py` stdlib only. No pip dependencies without an ADR.
 - Every gate change needs a test in `tests/` (red first). Run `python3 -m pytest tests/ -q`.
-- Gates live in `repos.toml` or in code, never in a file inside a target repo.
+- Gates live in the shared Registry (`Heim/agents/repos.toml`) or in code, never in a file inside a target repo.
 - Never log issue bodies, tokens or secrets. Log tool names and outcomes.
 - Secrets are only in `~/.secrets/familiar.env`. Never create `.env` in this folder.
 - Scripts that change files support `--dry-run` (see `bin/migrate.sh`).
-- Familiar must never be listed in its own `repos.toml`.
+- Familiar must never be listed in the shared Registry.
 - Guides in `guides/` stay ≤40 lines. Language rules go in a Stack guide, cross-language
   rules in `rules.md` (ADR 0006). Stack detection and setup live in `stack.py` and the
   Scripts `bin/detect-stack` and `bin/setup-worktree`.

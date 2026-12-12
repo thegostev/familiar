@@ -12,7 +12,7 @@ in the PR.
 Linear --webhook--> Tailscale Funnel --> bin/run.sh (launchd) --> server.py :3000
   start gates: signature, 60 s, actor = Alex (or Familiar under an Alex-delegated parent),
                label ready-for-agent, repo route
-  router:      label repo:<name>  ->  Linear project  ->  repos.toml
+  router:      label repo:<name>  ->  Linear project  ->  shared Registry
   stack:       worktree + dependencies (venv / node_modules / go mod) + Stack guide
   tool loop:   Ollama + 15 tools in a git worktree under ~/familiar-work
   compaction:  min(COMPACT_AT, 70% of num_ctx), fixed-shape summary, max 3 per run
@@ -30,7 +30,7 @@ Docs and decisions live one folder up: `../README.md`, `../docs/adr/`.
 |---|---|
 | Code (this repo) | `Heim/agents/familiar - linear/familiar/` |
 | Secrets + settings | `~/.secrets/familiar.env` (0600) - never in the vault |
-| Repo registry + gates | `repos.toml` (here; the model cannot edit it) |
+| Repo registry + gates | `Heim/agents/repos.toml` (shared with Nightly; the model cannot edit it) |
 | Coding rules for the model | `rules.md` (cross-language) + `guides/*.md` (per language) |
 | Stack Scripts | `bin/detect-stack`, `bin/setup-worktree` (stdlib, JSON, `--dry-run`) |
 | Sessions | `~/Library/Application Support/familiar/sessions/` |
@@ -55,7 +55,7 @@ launchd runs the Python binary directly (macOS privacy blocks a launchd shell fr
 | `start_work` | Worktree on a new branch + dependency setup. The server calls it when the router finds the repo |
 | `list_files`, `search`, `read_file` | Look around the work copy |
 | `replace_in_file`, `write_file` | Edit; refuses protected paths; runs `format`; resets "checks passed" |
-| `run_checks` | Runs the repo's checks from `repos.toml` with the work copy's tools on PATH |
+| `run_checks` | Runs the repo's checks from the shared Registry with the work copy's tools on PATH |
 | `show_diff` | Full diff for self-review |
 | `run_command` | Shell in the work copy, with a blocklist |
 | `open_pull_request` | PR gate, then commit, push, draft PR |
@@ -89,7 +89,7 @@ its own interpreter.
 | TypeScript / Node | the lockfile's manager (`pnpm`, `yarn`, `bun`, else npm `ci`/`install`) |
 | Go | `go mod download` (module cache is shared) |
 
-Override with `setup = "<command>"` in `repos.toml` (passed to the Script as `--command`), or
+Override with `setup = "<command>"` in the shared Registry (passed to the Script as `--command`), or
 `setup = false`. Install directories
 are written to the clone's `.git/info/exclude`, so they never enter a PR. Checks and
 commands run with `.venv/bin` and `node_modules/.bin` on PATH. A Stack guide
@@ -167,4 +167,4 @@ never call Ollama or Linear. Add new loop tests there rather than mocking global
 ## Limits
 
 `run_command` is a real shell as your macOS user. The blocklist stops mistakes, not a determined model.
-The hard walls are: path jail, repos.toml outside the worktree, the PR gate, draft-only PRs, and GitHub-side rules.
+The hard walls are: path jail, the Registry outside the worktree, the PR gate, draft-only PRs, and GitHub-side rules.
