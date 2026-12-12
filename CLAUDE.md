@@ -1,6 +1,7 @@
 # Familiar - code repo
 
-Self-hosted Linear agent. One file, `server.py`, Python standard library only (3.11+ for tomllib).
+Self-hosted Linear agent. `server.py` (the agent) plus `stack.py` (language detection and
+dependency setup shared with the Scripts). Python standard library only (3.11+ for tomllib).
 Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Write new ADRs there, not here.
 
 ## Rules for agents working on this repo
@@ -12,9 +13,22 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
 - Secrets are only in `~/.secrets/familiar.env`. Never create `.env` in this folder.
 - Scripts that change files support `--dry-run` (see `bin/migrate.sh`).
 - Familiar must never be listed in its own `repos.toml`.
+- Guides in `guides/` stay ≤40 lines. Language rules go in a Stack guide, cross-language
+  rules in `rules.md` (ADR 0006). Stack detection and setup live in `stack.py` and the
+  Scripts `bin/detect-stack` and `bin/setup-worktree`.
+- `load_guide` accepts only the names in `GUIDES` (`tdd`, `debug`, `heim`); Stack guides are
+  injected by `prepare_stack` and never loaded by name (ADR 0010).
+- The system prompt holds at most six Guardrails and the three `ask_user` cases. Every tool
+  description is one line, at most 100 characters; `tests/test_prompt.py` enforces both.
+- Scripts in `bin/` are stdlib-only, print one short JSON line on stdout, take `--dry-run`
+  when they change files, and are run by `start_work` through the server's Python.
 
 ## Known gaps
 
-- Actor gate reads `agentSession.creator.id`; confirm the field on a real webhook payload.
+- Actor gate reads `agentSession.creator.id`; self-delegated sessions have `creator: null`, so it must allow Familiar's own delegation (ADR 0007).
 - `run_command` blocklist is soft. Stronger isolation = separate macOS user (planned).
-- History in a session file; old worktrees are not cleaned up yet.
+- History in a session file; old worktrees are not cleaned up yet. They now hold
+  `.venv`/`node_modules`, so `git worktree remove --force` is needed (ADR 0009).
+- A `[WIP]` PR needs at least one changed file; a run that only explored ends with Linear progress notes (ADR 0008).
+- Stack setup is per worktree and serial inside `start_work`; a large `npm ci` can take
+  minutes before the first model call (ADR 0009).

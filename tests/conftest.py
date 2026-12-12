@@ -9,15 +9,17 @@ from pathlib import Path
 
 import pytest
 
+from harness import LoopHarness
+
 _TMP = Path(tempfile.mkdtemp(prefix="familiar-test-"))
 os.environ["FAMILIAR_ENV"] = str(_TMP / "missing.env")
 os.environ["FAMILIAR_REGISTRY"] = str(_TMP / "missing.toml")
 os.environ["STATE_DIR"] = str(_TMP / "state")
 os.environ["WORK_ROOT"] = str(_TMP / "work")
-os.environ["GUIDES_ROOT"] = str(_TMP / "guides")
 os.environ["LINEAR_WEBHOOK_SECRET"] = "test-secret"
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))  # server.py imports stack.py
 _spec = importlib.util.spec_from_file_location("server", ROOT / "server.py")
 server = importlib.util.module_from_spec(_spec)
 sys.modules["server"] = server
@@ -71,3 +73,13 @@ def state(repo, monkeypatch):
     out = server.tool_start_work(st, "demo")
     assert "Work copy ready" in out, out
     return st
+
+
+@pytest.fixture
+def harness(srv, state):
+    """Build a scripted loop turn: harness(reply(...), reply(...))."""
+
+    def make(*replies, session_id="harness"):
+        return LoopHarness(srv, state, *replies, session_id=session_id)
+
+    return make
