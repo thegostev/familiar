@@ -46,12 +46,14 @@ if pgrep -f "linear-ollama-agent/server.py" >/dev/null; then
   say "STOP the old server first (Ctrl-C in its Terminal), then run again."; exit 1
 fi
 say "OK   old server is not running"
-if ! ( for c in /opt/homebrew/bin/python3 python3.13 python3.12 python3.11 python3; do
-         command -v "$c" >/dev/null && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null && exit 0
-       done; exit 1 ); then
-  say "STOP no Python 3.11+ found - brew install python@3.13, then run again"; exit 1
-fi
-say "OK   Python 3.11+ found"
+PY_REAL=""
+for c in /opt/homebrew/bin/python3 python3.13 python3.12 python3.11 python3; do
+  if command -v "$c" >/dev/null && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    PY_REAL=$("$c" -c 'import os, sys; print(os.path.realpath(sys.executable))'); break
+  fi
+done
+[[ -n "$PY_REAL" ]] || { say "STOP no Python 3.11+ found - brew install python@3.13, then run again"; exit 1; }
+say "OK   Python for launchd: $PY_REAL"
 
 # 2. secrets out of the vault
 run "create $SECRETS (0700)" mkdir -p "$SECRETS"
@@ -85,7 +87,8 @@ run "create $STATE" mkdir -p "$STATE"
 
 # 4. launchd
 run "create ~/Library/LaunchAgents" mkdir -p "${PLIST:h}"
-run "render $PLIST" sh -c "sed -e 's|__RUN_SH__|$HERE/bin/run.sh|' -e 's|__LOGDIR__|$LOGDIR|' \
+run "render $PLIST" sh -c "sed -e 's|__PY__|$PY_REAL|' -e 's|__SERVER__|$HERE/server.py|' \
+  -e 's|__ENV__|$ENV_NEW|' -e 's|__LOGDIR__|$LOGDIR|' \
   '$HERE/launchd/com.thegostev.familiar.plist.template' > '$PLIST'"
 run "unload old job (if any)" sh -c "launchctl bootout gui/$(id -u)/$LABEL 2>/dev/null || true"
 run "load $LABEL" launchctl bootstrap "gui/$(id -u)" "$PLIST"
@@ -98,7 +101,11 @@ if (( ! DRY )); then
     say "OK   Familiar answers on :$PORT"
   else
     say "FAIL no answer on :$PORT - read $LOGDIR/err.log"
-    say "     'Operation not permitted' = give python3 access to Documents (System Settings > Privacy & Security)"
+    say "     'Operation not permitted' = macOS privacy. Do this once:"
+    say "     1. System Settings > Privacy & Security > Full Disk Access > +"
+    say "     2. Cmd-Shift-G, paste: $PY_REAL"
+    say "     3. launchctl kickstart -k gui/$(id -u)/$LABEL"
+    say "     A brew upgrade of Python changes this path: re-grant, then run migrate.sh again."
   fi
 fi
 

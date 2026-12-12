@@ -756,7 +756,28 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def local_host():
+    """macOS LocalHostName (same value bin/migrate.sh writes to FAMILIAR_HOST)."""
+    try:
+        out = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=5)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    import socket
+    return socket.gethostname().split(".")[0]
+
+
+def host_allowed():
+    """Familiar runs only on FAMILIAR_HOST: the code syncs to other Macs through Obsidian Sync."""
+    want = cfg("FAMILIAR_HOST")
+    return not want or local_host() == want
+
+
 def main():
+    if not host_allowed():
+        log(f"Familiar runs only on {cfg('FAMILIAR_HOST')}; this is {local_host()} - exit")
+        sys.exit(0)
     missing = [k for k, v in {"LINEAR_WEBHOOK_SECRET": WEBHOOK_SECRET, "LINEAR_CLIENT_ID": CLIENT_ID,
                               "LINEAR_CLIENT_SECRET": CLIENT_SECRET,
                               "LINEAR_ACCESS_TOKEN": token_state["access"]}.items() if not v]

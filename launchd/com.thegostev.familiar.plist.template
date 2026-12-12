@@ -1,20 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TCC: launchd-spawned processes cannot read ~/Documents without a grant, and no shell wrapper
+  routes around it (same as SuperwhisperObsidianWF WD-13/WD-16). So launchd runs the Python
+  binary directly, and that exact binary (__PY__) needs Full Disk Access.
+  No WorkingDirectory and no log files under ~/Documents: those are launchd's own opens.
+  caffeinate -i + ProcessType Interactive: no App Nap freeze on screen lock (WD-15).
+-->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.thegostev.familiar</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/zsh</string>
-    <string>__RUN_SH__</string>
+    <string>/usr/bin/caffeinate</string>
+    <string>-i</string>
+    <string>__PY__</string>
+    <string>__SERVER__</string>
   </array>
   <key>RunAtLoad</key><true/>
-  <!-- restart after a crash, but not after the planned exit 0 on the wrong host -->
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Interactive</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>FAMILIAR_ENV</key><string>__ENV__</string>
   </dict>
   <key>StandardOutPath</key><string>__LOGDIR__/out.log</string>
   <key>StandardErrorPath</key><string>__LOGDIR__/err.log</string>

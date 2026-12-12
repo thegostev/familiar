@@ -34,7 +34,7 @@ launchctl kickstart -k gui/$(id -u)/com.thegostev.familiar   # restart after a c
 tail -f ~/Library/Logs/familiar/out.log
 ```
 
-`run.sh` exits on any Mac except `FAMILIAR_HOST`, because this folder syncs to other Macs.
+launchd runs the Python binary directly (macOS privacy blocks a launchd shell from reading `~/Documents`). That one binary needs **Full Disk Access**; `migrate.sh` prints its path. `server.py` exits on any Mac except `FAMILIAR_HOST`, because this folder syncs to other Macs. `bin/run.sh` is for manual runs in Terminal.
 
 ## Tools the model has
 

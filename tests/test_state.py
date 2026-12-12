@@ -14,3 +14,11 @@ def test_system_prompt_lists_registry_and_rules(srv, monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "REGISTRY", {"demo": {"github": "x/demo"}})
     text = srv.system_prompt()
     assert "- demo: x/demo" in text and "Use pathlib." in text
+
+
+def test_host_gate(srv, monkeypatch):
+    monkeypatch.setattr(srv, "local_host", lambda: "macbook")
+    monkeypatch.setitem(srv.ENV, "FAMILIAR_HOST", "mac-mini")
+    assert srv.host_allowed() is False
+    monkeypatch.setattr(srv, "local_host", lambda: "mac-mini")
+    assert srv.host_allowed() is True
