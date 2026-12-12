@@ -96,7 +96,7 @@ OLLAMA_NUM_CTX = int(cfg("OLLAMA_NUM_CTX", "1048576"))
 WORK_ROOT = Path(cfg("WORK_ROOT", "~/familiar-work")).expanduser()
 STATE_DIR = Path(cfg("STATE_DIR", "~/Library/Application Support/familiar")).expanduser()
 # ADR 0006/0010: Guides live here, not in Heim skills; a Stack guide is injected by
-# language and never loaded by name. `split` joins the allowlist with M4 (Sub-tickets).
+# language and never loaded by name. `split` joins the allowlist with the Sub-ticket milestone.
 GUIDES_DIR = HERE / "guides"
 GUIDES = {g.strip() for g in cfg("GUIDES", "tdd,debug,heim").split(",") if g.strip()}
 ALLOWED_ACTOR_IDS = {a.strip() for a in cfg("ALLOWED_ACTOR_IDS").split(",") if a.strip()}
@@ -108,6 +108,20 @@ SETUP_TIMEOUT = int(cfg("SETUP_TIMEOUT", "600"))
 COMPACT_AT = int(cfg("COMPACT_AT", "200000"))
 MAX_COMPACTIONS = int(cfg("MAX_COMPACTIONS", "3"))
 KEEP_TOOL_RESULTS = 6
+# ADR 0011: the model writes the summary; the shape is fixed so Assumptions survive.
+SUMMARY_SECTIONS = ("## Done", "## Current state", "## Next", "## Assumptions", "## Files touched")
+SUMMARY_REQUEST = """Summarize this run so a fresh context can continue it without the earlier messages.
+Write exactly these five sections, with these exact headings, and nothing before them:
+## Done
+## Current state
+## Next
+## Assumptions
+## Files touched
+
+In Done, list what was actually completed. In Current state, give the branch, the last
+check result and anything half-done. In Next, give the immediate next actions. In
+Assumptions, list every decision recorded with record_assumption, or "none". In Files
+touched, list the paths changed. Do not call tools."""
 SHELL_BIN = "/bin/zsh" if Path("/bin/zsh").exists() else "/bin/bash"
 # Language detection, dependency setup and worktree ignores live in stack.py, shared with
 # the Scripts in bin/ that start_work runs (ADR 0009).
@@ -351,6 +365,8 @@ def ollama_chat(messages, tools):
         raise RuntimeError(f"Ollama error ({status}): {data.get('error', data)}")
     msg = data.get("message") or {}
     msg["content"] = THINK_RE.sub("", msg.get("content") or "").strip()
+    # ADR 0011: Compaction triggers on the prompt token count Ollama reports, not an estimate.
+    msg["prompt_eval_count"] = int(data.get("prompt_eval_count") or 0)
     return msg
 
 
@@ -930,36 +946,14 @@ def compact_at_tokens():
     return min(COMPACT_AT, int(OLLAMA_NUM_CTX * 0.7))
 
 
-def estimate_tokens(messages):
-    """Cheap token estimate (chars / 4); no tokenizer in the standard library."""
-    chars = 0
-    for m in messages:
-        chars += len(str(m.get("content") or ""))
-        if m.get("tool_calls"):
-            chars += len(json.dumps(m["tool_calls"]))
-    return chars // 4
-
-
-def compact_history(messages, state, step):
-    """Replace older loop history with one fixed-shape summary (ADR 0005).
-
-    Keeps the system prompt, the Ticket, and the last KEEP_TOOL_RESULTS tool
-    results. The summary shape is fixed: Done / Current state / Next /
-    Assumptions / Files touched, because a free-form summary loses Assumptions.
-    """
-    system = next((m for m in messages if m.get("role") == "system"), None)
-    # Sessions saved before ADR 0005 have no ticket_message; their first user
-    # message is the Ticket from new_session.
-    ticket = state.get("ticket_message") or next(
-        (m for m in messages if m.get("role") == "user"), None)
-    tools = [m for m in messages if m.get("role") == "tool"][-KEEP_TOOL_RESULTS:]
+def fallback_summary(state):
+    """A factual summary from session state, used only when the model call fails."""
     actions = state.get("actions") or []
     done = "\n".join(f"- {a['tool']}({a['param']}) -> {a['outcome']}"
                      for a in actions[-20:]) or "- (nothing recorded)"
     files = state.get("files_touched") or []
     issue = state.get("issue") or {}
-    summary = (
-        f"Summary of earlier work (compacted at step {step}):\n"
+    return (
         f"## Done\n{done}\n\n"
         f"## Current state\n"
         f"- Ticket: {issue.get('identifier', '')} {issue.get('title', '')}\n"
@@ -970,10 +964,61 @@ def compact_history(messages, state, step):
         f"## Assumptions\n{assumptions_md(state)}\n\n"
         f"## Files touched\n"
         + ("\n".join(f"- {f}" for f in files) or "- (none)"))
+
+
+def model_summary(chat, messages, state):
+    """Ask the model for the fixed-shape summary; retry once when a section is missing.
+
+    ADR 0011: a missing section is rejected once and asked for again; the second answer
+    is accepted as is, so a stubborn model cannot loop the run. The deterministic
+    fallback keeps the run alive when the model call itself fails.
+    """
+    request = [dict(m) for m in messages] + [{"role": "user", "content": SUMMARY_REQUEST}]
+    summary = ""
+    for attempt in (1, 2):
+        try:
+            msg = chat(request, [])
+        except (RuntimeError, OSError, ValueError):
+            traceback.print_exc()
+            log("compaction summary call failed; using the state-based summary")
+            return fallback_summary(state)
+        summary = (msg.get("content") or "").strip()
+        missing = [heading for heading in SUMMARY_SECTIONS if heading not in summary]
+        if not missing:
+            return summary
+        if attempt == 1:
+            log(f"compaction summary missing {', '.join(missing)}; asking again")
+            request = request + [
+                {"role": "assistant", "content": summary},
+                {"role": "user", "content": (
+                    f"Your summary is missing {', '.join(missing)}. Rewrite the whole "
+                    "summary with all five headings exactly as listed.")},
+            ]
+    return summary or fallback_summary(state)
+
+
+def compact_history(messages, state, step, chat):
+    """Replace older loop history with one model-written, fixed-shape summary (ADR 0005).
+
+    Keeps the system prompt (which carries the Stack guide), the Ticket, and the last
+    KEEP_TOOL_RESULTS tool results in full. The summary shape is fixed: Done / Current
+    state / Next / Assumptions / Files touched, because a free-form summary loses
+    Assumptions (ADR 0011).
+    """
+    system = next((m for m in messages if m.get("role") == "system"), None)
+    # Sessions saved before ADR 0005 have no ticket_message; their first user
+    # message is the Ticket from new_session.
+    ticket = state.get("ticket_message") or next(
+        (m for m in messages if m.get("role") == "user"), None)
+    tools = [m for m in messages if m.get("role") == "tool"][-KEEP_TOOL_RESULTS:]
+    summary = model_summary(chat, messages, state)
+    content = f"Summary of earlier work (compacted at step {step}):\n{summary}"
     messages[:] = ([system] if system else []) + ([ticket] if ticket else []) + \
-                  [{"role": "user", "content": summary}] + tools
+                  [{"role": "user", "content": content}] + tools
     state["compactions"] = int(state.get("compactions") or 0) + 1
-    return summary
+    # The next model call reports the compacted prompt size; never re-trigger before it does.
+    state["prompt_tokens"] = 0
+    return content
 
 
 def stop_with_wip(state, sid, post, reason, notes=""):
@@ -1024,20 +1069,22 @@ def run_loop(sid, chat=None, post=None, *, max_steps=None, turn_timeout=None, cl
     state = sessions[sid]
     msgs = state["messages"]
     started = clock()
-    compactions = 0
+    compactions = int(state.get("compactions") or 0)
     for step in range(max_steps):
         if clock() - started > turn_timeout:
             stop_with_wip(state, sid, post, f"the {turn_timeout // 60}-minute Budget ran out")
             return
-        if estimate_tokens(msgs) > compact_at_tokens():
+        # ADR 0011: prompt size comes from Ollama's last response, not an estimate.
+        if int(state.get("prompt_tokens") or 0) >= compact_at_tokens():
             if compactions >= MAX_COMPACTIONS:
                 stop_with_wip(state, sid, post, f"history hit the {MAX_COMPACTIONS}-compaction limit")
                 return
-            compact_history(msgs, state, step)
-            compactions += 1
+            compact_history(msgs, state, step, chat)
+            compactions = int(state.get("compactions") or 0)
             post(sid, {"type": "thought",
                        "body": f"Compacted history ({compactions}/{MAX_COMPACTIONS}) to keep the run in the model's smart zone."})
         msg = chat(msgs, TOOL_SPECS)
+        state["prompt_tokens"] = int(msg.get("prompt_eval_count") or 0)
         calls = msg.get("tool_calls") or []
         text = msg.get("content") or ""
         msgs.append({"role": "assistant", "content": text, **({"tool_calls": calls} if calls else {})})

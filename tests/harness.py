@@ -88,11 +88,13 @@ class LoopHarness:
         return [m for m in self.state["messages"] if m.get("role") == "tool"]
 
 
-def reply(content="", *tool_calls):
-    """An Ollama assistant message, optionally with tool calls."""
+def reply(content="", *tool_calls, prompt_eval_count=None):
+    """An Ollama assistant message, optionally with tool calls and a prompt token count."""
     message = {"role": "assistant", "content": content}
     if tool_calls:
         message["tool_calls"] = list(tool_calls)
+    if prompt_eval_count is not None:
+        message["prompt_eval_count"] = prompt_eval_count
     return message
 
 

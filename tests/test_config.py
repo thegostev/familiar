@@ -25,17 +25,12 @@ def test_compaction_threshold_uses_the_smaller_limit(srv, monkeypatch):
     assert srv.compact_at_tokens() == 70_000
 
 
-def test_token_estimate_is_chars_over_four(srv):
-    assert srv.estimate_tokens([{"content": "x" * 400}]) == 100
+def test_compaction_keeps_six_tool_results_and_the_fixed_sections(srv):
+    assert srv.KEEP_TOOL_RESULTS == 6
+    assert srv.SUMMARY_SECTIONS == (
+        "## Done", "## Current state", "## Next", "## Assumptions", "## Files touched")
 
 
 def test_guide_allowlist_is_the_three_method_guides(srv):
-    # Stack guides are injected, never loaded (ADR 0010). `split` arrives with M4.
+    # Stack guides are injected, never loaded (ADR 0010). `split` arrives with Sub-tickets.
     assert srv.GUIDES == {"tdd", "debug", "heim"}
-
-
-def test_token_estimate_counts_tool_call_arguments(srv):
-    # write_file puts the file body in tool_calls, not in content.
-    msgs = [{"content": "", "tool_calls": [
-        {"function": {"name": "write_file", "arguments": {"content": "x" * 400}}}]}]
-    assert srv.estimate_tokens(msgs) >= 100
