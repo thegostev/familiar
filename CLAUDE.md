@@ -16,18 +16,23 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
 - Guides in `guides/` stay ≤40 lines. Language rules go in a Stack guide, cross-language
   rules in `rules.md` (ADR 0006). Stack detection and setup live in `stack.py` and the
   Scripts `bin/detect-stack` and `bin/setup-worktree`.
-- `load_guide` accepts only the names in `GUIDES` (`tdd`, `debug`, `heim`); Stack guides are
-  injected by `prepare_stack` and never loaded by name (ADR 0010).
+- `load_guide` accepts only the names in `GUIDES` (`tdd`, `debug`, `heim`, `split`); Stack
+  guides are injected by `prepare_stack` and never loaded by name (ADR 0010).
 - The system prompt holds at most six Guardrails and the three `ask_user` cases. Every tool
   description is one line, at most 100 characters; `tests/test_prompt.py` enforces both.
 - Compaction triggers only on Ollama's `prompt_eval_count`, and its summary is written by
   the model in the five fixed sections (ADR 0011). Tests live in `tests/test_compaction.py`.
 - Scripts in `bin/` are stdlib-only, print one short JSON line on stdout, take `--dry-run`
   when they change files, and are run by `start_work` through the server's Python.
+- Sub-tickets are created only through `create_sub_ticket`; the server owns the parent,
+  labels, project and delegate, and enforces depth 1 and five per parent (ADR 0012).
+  Tests live in `tests/test_subtickets.py`.
 
 ## Known gaps
 
-- Actor gate reads `agentSession.creator.id`; self-delegated sessions have `creator: null`, so it must allow Familiar's own delegation (ADR 0007).
+- Self-delegated sessions (`creator: null`) are allowed only when `appUser` is Familiar and
+  the issue's parent is in `STATE_DIR/approved-parents.json`. Nothing revokes an old
+  approval automatically.
 - `run_command` blocklist is soft. Stronger isolation = separate macOS user (planned).
 - History in a session file; old worktrees are not cleaned up yet. They now hold
   `.venv`/`node_modules`, so `git worktree remove --force` is needed (ADR 0009).

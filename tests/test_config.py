@@ -31,6 +31,6 @@ def test_compaction_keeps_six_tool_results_and_the_fixed_sections(srv):
         "## Done", "## Current state", "## Next", "## Assumptions", "## Files touched")
 
 
-def test_guide_allowlist_is_the_three_method_guides(srv):
+def test_guide_allowlist_is_the_four_method_guides(srv):
     # Stack guides are injected, never loaded (ADR 0010). `split` arrives with Sub-tickets.
-    assert srv.GUIDES == {"tdd", "debug", "heim"}
+    assert srv.GUIDES == {"tdd", "debug", "heim", "split"}

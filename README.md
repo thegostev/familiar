@@ -10,13 +10,15 @@ in the PR.
 
 ```
 Linear --webhook--> Tailscale Funnel --> bin/run.sh (launchd) --> server.py :3000
-  start gates: signature, 60 s, actor = Alex, label ready-for-agent, repo route
+  start gates: signature, 60 s, actor = Alex (or Familiar under an Alex-delegated parent),
+               label ready-for-agent, repo route
   router:      label repo:<name>  ->  Linear project  ->  repos.toml
   stack:       worktree + dependencies (venv / node_modules / go mod) + Stack guide
-  tool loop:   Ollama + 14 tools in a git worktree under ~/familiar-work
+  tool loop:   Ollama + 15 tools in a git worktree under ~/familiar-work
   compaction:  min(COMPACT_AT, 70% of num_ctx), fixed-shape summary, max 3 per run
   PR gate:     checks pass, diff size, protected paths, four body sections
                -> gh pr create --draft  ("Fixes LAG-n")
+  split:       too big or the size gate refuses -> <=5 Sub-tickets, delegated to Familiar
   fallback:    Budget out or model stops early -> [WIP] draft PR with progress notes
 ```
 
@@ -57,8 +59,9 @@ launchd runs the Python binary directly (macOS privacy blocks a launchd shell fr
 | `show_diff` | Full diff for self-review |
 | `run_command` | Shell in the work copy, with a blocklist |
 | `open_pull_request` | PR gate, then commit, push, draft PR |
-| `load_guide` | Method Guide from `guides/` (`tdd`, `debug`, `heim`); Stack guides are injected, not loaded |
+| `load_guide` | Method Guide from `guides/` (`tdd`, `debug`, `heim`, `split`); Stack guides are injected, not loaded |
 | `record_assumption` | Records an unasked decision for the PR; never stops the loop |
+| `create_sub_ticket` | Adds one Sub-ticket; the server sets parent, `ready-for-agent`, repo label, project and delegate |
 | `ask_user` | Posts one blocking question and stops; the reply resumes the same work copy |
 | `finish` | Summary in Linear; if no PR is open, the server opens a `[WIP]` draft PR |
 
@@ -103,8 +106,8 @@ The model-facing surface is deliberately small (ADR 0010):
   access or a secret is missing, or a change would alter public behavior the Ticket did not
   ask for. The reply resumes the session. Every other decision is a `record_assumption` line
   in the PR.
-- `load_guide` serves only the method Guides in `guides/` (`tdd`, `debug`, `heim`). Stack
-  guides are injected by language and cannot be loaded by name.
+- `load_guide` serves only the method Guides in `guides/` (`tdd`, `debug`, `heim`, `split`).
+  Stack guides are injected by language and cannot be loaded by name.
 - Dependencies are added when the work needs them and justified in the PR body.
 - Every tool description is one line (≤100 characters) and every parameter has a one-line
   description; `tests/test_prompt.py` enforces both.
@@ -118,6 +121,24 @@ section is asked for again once, then accepted as is. The server rebuilds the hi
 the system prompt (with the Stack guide), the Ticket, that summary and the last six tool
 results. After three compactions the run opens a `[WIP]` PR (ADR 0005, ADR 0011).
 
+## Sub-tickets (M5)
+
+When the planned change will not fit `max_changed_lines`, or the PR gate refuses it for
+size, Familiar splits the Ticket instead of asking Alex. `create_sub_ticket(title,
+description)` takes only those two fields: the server sets the parent, `ready-for-agent`,
+the repo label, the project and the delegation, so the new ticket starts as its own run.
+The server enforces one level of nesting and at most five Sub-tickets per parent, and
+refuses a duplicate title; a Sub-ticket that needs splitting finishes its slice or records
+an assumption. After a split with an unchanged work copy (checked against the base, so
+`run_command` edits count) the run ends with the list of Sub-tickets and Assumptions instead
+of a `[WIP]` PR; a run that changed files still gets the WIP fallback so partial work is not
+hidden (ADR 0007, ADR 0012).
+
+The actor gate accepts a session with no creator (Familiar delegating to itself) only when
+its `appUser` is Familiar and the issue's parent is a Ticket an allowlisted actor
+delegated. Approved parent ids persist in `STATE_DIR/approved-parents.json`, written
+atomically before the delegation.
+
 ## 📄 Settings (`~/.secrets/familiar.env`)
 
 | Key | Default |
@@ -129,7 +150,7 @@ results. After three compactions the run opens a `[WIP]` PR (ADR 0005, ADR 0011)
 | `MAX_STEPS` / `TURN_TIMEOUT` / `CMD_TIMEOUT` | `150` / `7200` s / `300` s |
 | `COMPACT_AT` / `MAX_COMPACTIONS` | `200000` tokens / `3` per run |
 | `WORK_ROOT` / `STATE_DIR` | see table above |
-| `GUIDES` | `tdd,debug,heim` (allowlist for `load_guide`) |
+| `GUIDES` | `tdd,debug,heim,split` (allowlist for `load_guide`) |
 | `SETUP_TIMEOUT` | `600` seconds per setup command |
 | `PORT` | `3000` (must match Tailscale Funnel) |
 | `LINEAR_*` | app credentials and tokens (token refreshes itself) |

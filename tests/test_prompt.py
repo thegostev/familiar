@@ -50,7 +50,7 @@ def test_every_tool_parameter_has_a_one_line_description(srv):
 
 def test_load_guide_refuses_stack_guides_and_unknown_names(srv, tmp_path, monkeypatch):
     monkeypatch.setattr(srv, "GUIDES_DIR", tmp_path)
-    for name in srv.stack.STACK_GUIDES | {"split", "rm-rf"}:
+    for name in srv.stack.STACK_GUIDES | {"rm-rf"}:
         assert "Unknown guide" in srv.tool_load_guide({}, name)
 
 

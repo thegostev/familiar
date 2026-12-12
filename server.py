@@ -7,6 +7,7 @@ Flow:
   -> router picks the repo from repos.toml (repo: label, then Linear project)
   -> tool loop with Ollama: explore, edit, run checks, compact history when needed
   -> PR gate (checks pass, diff size, protected paths) -> draft PR. You review and merge.
+  -> Too big for one PR -> up to 5 Sub-tickets, delegated to Familiar (ADR 0007, ADR 0012).
   -> Budget runs out or the model stops early -> [WIP] draft PR with progress notes.
      Familiar never asks Alex to continue (ADR 0005, ADR 0008).
 
@@ -96,9 +97,9 @@ OLLAMA_NUM_CTX = int(cfg("OLLAMA_NUM_CTX", "1048576"))
 WORK_ROOT = Path(cfg("WORK_ROOT", "~/familiar-work")).expanduser()
 STATE_DIR = Path(cfg("STATE_DIR", "~/Library/Application Support/familiar")).expanduser()
 # ADR 0006/0010: Guides live here, not in Heim skills; a Stack guide is injected by
-# language and never loaded by name. `split` joins the allowlist with the Sub-ticket milestone.
+# language and never loaded by name. `split` joins the allowlist with Sub-tickets (ADR 0012).
 GUIDES_DIR = HERE / "guides"
-GUIDES = {g.strip() for g in cfg("GUIDES", "tdd,debug,heim").split(",") if g.strip()}
+GUIDES = {g.strip() for g in cfg("GUIDES", "tdd,debug,heim,split").split(",") if g.strip()}
 ALLOWED_ACTOR_IDS = {a.strip() for a in cfg("ALLOWED_ACTOR_IDS").split(",") if a.strip()}
 MAX_STEPS = int(cfg("MAX_STEPS", "150"))
 TURN_TIMEOUT = int(cfg("TURN_TIMEOUT", "7200"))
@@ -108,6 +109,11 @@ SETUP_TIMEOUT = int(cfg("SETUP_TIMEOUT", "600"))
 COMPACT_AT = int(cfg("COMPACT_AT", "200000"))
 MAX_COMPACTIONS = int(cfg("MAX_COMPACTIONS", "3"))
 KEEP_TOOL_RESULTS = 6
+# ADR 0007/0012: Familiar splits a Ticket at most once, into at most five Sub-tickets.
+MAX_SUB_TICKETS = 5
+# Parent Ticket ids that an allowlisted actor delegated; Familiar's own delegation
+# passes the actor gate only for these parents (ADR 0007).
+APPROVALS_PATH = STATE_DIR / "approved-parents.json"
 # ADR 0011: the model writes the summary; the shape is fixed so Assumptions survive.
 SUMMARY_SECTIONS = ("## Done", "## Current state", "## Next", "## Assumptions", "## Files touched")
 SUMMARY_REQUEST = """Summarize this run so a fresh context can continue it without the earlier messages.
@@ -151,7 +157,7 @@ GUARDRAILS = [
     "Never invent a result: read the output and report what actually happened.",
     "Never decide silently: record every unasked decision with record_assumption.",
     "Call ask_user only for the three cases below; everything else is your decision.",
-    "Keep the diff small. If the work is too large, do the first slice and record the rest.",
+    "Keep the diff small. If the work is too large, split it with create_sub_ticket.",
 ]
 ASK_USER_CASES = [
     "the Ticket contradicts itself or the code",
@@ -164,12 +170,13 @@ How to work:
 1. The server usually starts the work copy. If its message says "Work copy ready", do not call start_work. Follow the repo rules in that message and the Stack guide in this prompt.
 2. Explore with list_files, search, read_file. Edit with replace_in_file (preferred) or write_file.
 3. Run run_checks after every edit; fix the cause. Then show_diff and review the whole change.
-4. Call open_pull_request with a title and a body with exactly these sections:
+4. If the work will not fit the repo's line limit, call create_sub_ticket once per slice (see the split guide) instead of opening a PR.
+5. Otherwise call open_pull_request with a title and a body with exactly these sections:
    ## What changed
    ## Why
    ## How Familiar tested it
    The server adds ## Assumptions from what you recorded.
-5. Call finish with a short summary and the PR link.
+6. Call finish with a short summary and the PR link.
 
 Guardrails:
 {chr(10).join(f"{i}. {g}" for i, g in enumerate(GUARDRAILS, 1))}
@@ -177,9 +184,9 @@ Guardrails:
 Ask with ask_user only when {ASK_USER_CASES[0]}, {ASK_USER_CASES[1]}, or {ASK_USER_CASES[2]}. It posts the question in Linear and ends the run until Alex replies.
 
 Dependencies: add one only when the work needs it; justify it in the PR body.
-Guides: load_guide has "tdd", "debug" and "heim"; follow tdd when tests are possible.
+Guides: load_guide has "tdd", "debug", "heim" and "split"; follow tdd when tests are possible.
 
-Never work on main. open_pull_request is the only way to publish; you cannot push or merge. If you cannot finish, call finish: the server opens a [WIP] draft PR with your progress notes."""
+Never work on main. open_pull_request is the only way to publish; you cannot push or merge. If you cannot finish, call finish: the server opens a [WIP] draft PR with your progress notes, or lists the Sub-tickets you split into."""
 
 
 def system_prompt(state=None):
@@ -234,6 +241,50 @@ def load_session(sid):
         except json.JSONDecodeError:
             log(f"session {sid[:8]}: state file is broken, starting fresh")
     return False
+
+
+# ---------- approved parents (ADR 0007) ----------
+
+approvals_lock = threading.RLock()
+
+
+def approved_parents():
+    """Issue ids an allowlisted actor delegated; Familiar may split only these."""
+    with approvals_lock:
+        try:
+            return set(json.loads(APPROVALS_PATH.read_text()) or [])
+        except (OSError, json.JSONDecodeError, TypeError):
+            return set()
+
+
+def approve_parent(issue_id, identifier=""):
+    """Persist that an allowlisted actor delegated this Ticket. Return False when unwritable.
+
+    The caller must not delegate unless this returns True: a session that starts
+    without the approval on disk is refused by the actor gate. The write is atomic
+    (tmp + replace) because the delegated session can read the file immediately.
+    """
+    keys = {k for k in (issue_id, identifier) if k}
+    if not keys:
+        return False
+    with approvals_lock:
+        ids = approved_parents()
+        if keys <= ids:
+            return True
+        ids |= keys
+        tmp = APPROVALS_PATH.with_name(f".{APPROVALS_PATH.name}.{os.getpid()}.tmp")
+        try:
+            APPROVALS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(sorted(ids)))
+            os.replace(tmp, APPROVALS_PATH)
+            return True
+        except OSError as e:
+            log(f"could not persist approved parent {identifier or issue_id}: {e}")
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
 
 
 # ---------- HTTP ----------
@@ -319,6 +370,21 @@ def post_action(sid, action, parameter, result=None, post=None):
 
 ISSUE_Q = """query($id: String!) { issue(id: $id) {
   identifier labels { nodes { name } } project { slugId name } } }"""
+# ADR 0007/0012: splitting reads limits from Linear and creates one Sub-ticket.
+PARENT_Q = """query($id: String!) { issue(id: $id) { id parent { id identifier } } }"""
+SUBTICKET_Q = """query($id: String!) { issue(id: $id) {
+  id identifier
+  team { id labels(first: 100) { nodes { id name } } }
+  project { id }
+  parent { id identifier }
+  children(first: 50) { nodes { id title identifier url } } } }"""
+ISSUE_CREATE_M = """mutation($input: IssueCreateInput!) { issueCreate(input: $input) {
+  success issue { id identifier url } } }"""
+# ADR 0007 verified that issueUpdate(delegateId) starts the session; create first, then delegate.
+ISSUE_UPDATE_M = """mutation($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success } }"""
+LABEL_CREATE_M = """mutation($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) {
+  success issueLabel { id } } }"""
 
 
 def actor_id(event):
@@ -567,7 +633,10 @@ def tool_start_work(state, repo, **_):
                  src=str(src), checks_ok=False)
     stack.ensure_worktree_ignores(dest)
     setup = prepare_stack(state)
-    msg = f"Work copy ready for {repo} on new branch {branch} (from {base}). Paths are relative to its root."
+    limit = int(REGISTRY[repo].get("max_changed_lines", 400))
+    msg = (f"Work copy ready for {repo} on new branch {branch} (from {base}). Paths are relative to its root.\n"
+           f"PR size limit: {limit} changed lines. If the work will not fit, use create_sub_ticket "
+           "(see the split guide) instead of one PR.")
     if state.get("stack"):
         msg += f"\n\nStack: {state['stack']} (guide injected into the system prompt)\n{clip(setup, 6000)}"
     rules = repo_rules(dest)
@@ -711,6 +780,118 @@ def tool_record_assumption(state, question, decision, **_):
             "It goes under Assumptions in the PR. Continue; do not wait for Alex.")
 
 
+# ---------- sub-tickets (ADR 0007/0012) ----------
+
+_viewer_id = {"value": ""}
+
+
+def familiar_user_id():
+    """Familiar's own Linear user id, used to delegate Sub-tickets to itself."""
+    if not _viewer_id["value"]:
+        try:
+            viewer = (linear_gql("{ viewer { id } }") or {}).get("viewer") or {}
+            _viewer_id["value"] = viewer.get("id") or ""
+        except Exception:
+            traceback.print_exc()
+    return _viewer_id["value"]
+
+
+def sub_ticket_label_ids(state, team):
+    """Ids of ready-for-agent and repo:<name> for the team; create a missing label."""
+    nodes = (team.get("labels") or {}).get("nodes") or []
+    by_name = {n.get("name"): n.get("id") for n in nodes}
+    wanted = [READY_LABEL]
+    if state.get("repo"):
+        wanted.append(f"{REPO_LABEL_PREFIX}{state['repo']}")
+    ids = []
+    for name in wanted:
+        if by_name.get(name):
+            ids.append(by_name[name])
+            continue
+        data = linear_gql(LABEL_CREATE_M, {"input": {"name": name, "teamId": team.get("id")}})
+        label = (data.get("issueLabelCreate") or {}).get("issueLabel") or {}
+        if not label.get("id"):
+            raise RuntimeError(f"could not create the label {name!r}")
+        ids.append(label["id"])
+    return ids
+
+
+def tool_create_sub_ticket(state, title, description, **_):
+    """M5: create one Sub-ticket; the server owns every field except title and description."""
+    if not state.get("worktree"):
+        return "Call start_work(repo) first."
+    title = (title or "").strip()
+    description = (description or "").strip()
+    if not title:
+        return "A Sub-ticket needs a title."
+    if not description:
+        return ("A Sub-ticket needs a description with acceptance and files. "
+                "Load the split guide with load_guide('split').")
+    issue = state.get("issue") or {}
+    ref = issue.get("id") or issue.get("identifier")
+    if not ref:
+        return "I do not know the parent Ticket id, so I cannot split it."
+    try:
+        found = (linear_gql(SUBTICKET_Q, {"id": ref}) or {}).get("issue") or {}
+    except Exception as e:
+        return f"Could not read the parent Ticket from Linear: {e}"
+    if found.get("parent"):
+        return ("Refused: this issue is already a Sub-ticket and cannot be split again; "
+                "nesting is capped at one level. Finish its slice here or record an assumption.")
+    children = (found.get("children") or {}).get("nodes") or []
+    made_here = state.get("sub_tickets") or []
+    if len(children) >= MAX_SUB_TICKETS or len(made_here) >= MAX_SUB_TICKETS:
+        return (f"Refused: this Ticket already has {max(len(children), len(made_here))} Sub-tickets "
+                f"(limit {MAX_SUB_TICKETS}). Finish the rest here or record an assumption.")
+    if any((x.get("title") or "").strip().lower() == title.lower()
+           for x in [*children, *made_here]):
+        return (f"Refused: a Sub-ticket titled {title!r} already exists. Do not create it twice; "
+                "split a different slice or finish.")
+    team = found.get("team") or {}
+    if not team.get("id"):
+        return "Could not find this Ticket's team in Linear, so I cannot create a Sub-ticket."
+    delegate = familiar_user_id()
+    if not delegate:
+        return "I do not know Familiar's Linear user id, so I cannot delegate a Sub-ticket."
+    try:
+        label_ids = sub_ticket_label_ids(state, team)
+    except Exception as e:
+        return f"Could not prepare the labels for a Sub-ticket: {e}"
+    payload = {"title": title, "description": description, "teamId": team["id"],
+               "parentId": found.get("id"), "labelIds": label_ids}
+    project = (found.get("project") or {}).get("id")
+    if project:
+        payload["projectId"] = project
+    try:
+        result = (linear_gql(ISSUE_CREATE_M, {"input": payload}) or {}).get("issueCreate") or {}
+    except Exception as e:
+        return (f"Could not tell whether the Sub-ticket was created ({e}). You may retry the "
+                "same title: an existing duplicate is refused, so a retry cannot create two.")
+    created = result.get("issue") or {}
+    if not result.get("success") or not created.get("identifier"):
+        return "Linear refused the Sub-ticket; nothing was created."
+    ticket = {"id": created.get("id"), "identifier": created.get("identifier"),
+              "url": created.get("url", ""), "title": title, "delegated": False}
+    state.setdefault("sub_tickets", []).append(ticket)
+    # The approval must be on disk before the delegated session's webhook can arrive.
+    if not approve_parent(found.get("id"), found.get("identifier", "")):
+        return (f"Created Sub-ticket {created['identifier']} but could not save the split approval, "
+                "so it was not delegated. Tell Alex; do not retry.")
+    try:
+        updated = linear_gql(ISSUE_UPDATE_M, {
+            "id": created.get("id"), "input": {"delegateId": delegate}}) or {}
+        if not (updated.get("issueUpdate") or {}).get("success"):
+            return (f"Created Sub-ticket {created['identifier']} but Linear did not delegate it. "
+                    "Record an assumption and tell Alex.")
+    except Exception as e:
+        return (f"Created Sub-ticket {created['identifier']} but delegation failed: {e}. "
+                "Record an assumption and tell Alex.")
+    ticket["delegated"] = True
+    return (f"Created Sub-ticket {created['identifier']} {created.get('url', '')}. "
+            f"It has {READY_LABEL}, repo:{state.get('repo', '')}, the project and is delegated to "
+            "Familiar, so it starts as its own run. Do not do its work here; split the rest or finish.")
+
+
 def changed_lines(state):
     """Stage everything, then return (changed line count, repo-relative paths)."""
     wt = state["worktree"]
@@ -729,8 +910,8 @@ def pr_gate(state):
     changed, names = changed_lines(state)
     limit = int(r.get("max_changed_lines", 400))
     if changed > limit:
-        return (f"Blocked: {changed} changed lines (limit {limit}). Split the work into smaller changes; "
-                "a WIP PR has the same limit.")
+        return (f"Blocked: {changed} changed lines (limit {limit}). Split the Ticket with "
+                "create_sub_ticket into Sub-tickets (load_guide('split')); a WIP PR has the same limit.")
     bad = [f for f in names if is_protected(state, f)]
     if bad:
         return f"Blocked: protected paths changed: {', '.join(bad)}. Revert them; record an assumption if the change cannot be avoided."
@@ -855,7 +1036,8 @@ def open_wip_pr(state, sections, progress, reason):
     if bad:
         return None, f"protected paths changed ({', '.join(bad)}), so no PR was opened"
     if total > limit:
-        return None, f"the change is {total} lines, over the {limit}-line limit"
+        hint = "" if state.get("sub_tickets") else "; split it with create_sub_ticket"
+        return None, f"the change is {total} lines, over the {limit}-line limit{hint}"
     if state.get("pr_url"):
         sh(["git", "add", "-A"], wt)
         sh(["git", "commit", "-m", f"WIP: {reason}"], wt)
@@ -912,19 +1094,25 @@ TOOLS = {
                           {"title": {"type": "string", "description": "PR title"},
                            "body": {"type": "string",
                                     "description": "Sections: What changed, Why, How Familiar tested it"}}),
-    "load_guide": (tool_load_guide, "Load an allowed how-to: tdd, debug or heim.",
-                   {"name": {"type": "string", "description": "tdd, debug or heim"}}),
+    "load_guide": (tool_load_guide, "Load an allowed how-to: tdd, debug, heim or split.",
+                   {"name": {"type": "string", "description": "tdd, debug, heim or split"}}),
     "record_assumption": (tool_record_assumption, "Record an unasked decision for the PR; never stops the run.",
                           {"question": {"type": "string", "description": "Decision Alex would otherwise be asked"},
                            "decision": {"type": "string", "description": "What you decided"}}),
+    "create_sub_ticket": (tool_create_sub_ticket,
+                          "Split the Ticket: the server sets parent, labels, project and delegate.",
+                          {"title": {"type": "string", "description": "Title of one slice"},
+                           "description": {"type": "string",
+                                           "description": "What, acceptance, files and order for the slice"}}),
     "ask_user": (None, "Ask one blocking question in Linear and stop for the reply.",
                  {"question": {"type": "string", "description": "What blocks you and what you need"}}),
-    "finish": (None, "End with a summary; without a PR the server opens a [WIP] draft.",
+    "finish": (None, "End with a summary; the server reports any Sub-tickets or PR.",
                {"summary": {"type": "string", "description": "Short result and PR link"}}),
 }
 REQUIRED = {"start_work": ["repo"], "search": ["pattern"], "read_file": ["path"], "write_file": ["path", "content"],
             "replace_in_file": ["path", "old", "new"], "run_command": ["command"], "load_guide": ["name"],
             "open_pull_request": ["title", "body"], "record_assumption": ["question", "decision"],
+            "create_sub_ticket": ["title", "description"],
             "ask_user": ["question"], "finish": ["summary"]}
 TOOL_SPECS = [{"type": "function", "function": {
     "name": name, "description": desc,
@@ -935,7 +1123,8 @@ ACTION_LABEL = {"start_work": "Starting work", "list_files": "Listing files", "s
                 "read_file": "Reading", "write_file": "Writing", "replace_in_file": "Editing",
                 "run_checks": "Running checks", "show_diff": "Reviewing diff", "run_command": "Running",
                 "open_pull_request": "Opening PR", "load_guide": "Reading guide",
-                "record_assumption": "Recording assumption"}
+                "record_assumption": "Recording assumption",
+                "create_sub_ticket": "Creating sub-ticket"}
 SHOW_RESULT = ("run_command", "run_checks", "open_pull_request", "start_work")
 
 
@@ -1021,6 +1210,15 @@ def compact_history(messages, state, step, chat):
     return content
 
 
+def sub_tickets_md(state):
+    """One line per Sub-ticket this run created, with a delegation warning when needed."""
+    lines = []
+    for t in state.get("sub_tickets") or []:
+        note = "" if t.get("delegated") else " - NOT delegated; tell Alex"
+        lines.append(f"- {t.get('identifier')}: {t.get('title')} ({t.get('url', '')}){note}")
+    return "\n".join(lines)
+
+
 def stop_with_wip(state, sid, post, reason, notes=""):
     """M1: a run never ends by asking Alex to continue; it ends with a WIP PR or notes."""
     url, why = None, ""
@@ -1036,11 +1234,33 @@ def stop_with_wip(state, sid, post, reason, notes=""):
         body = f"I stopped because {reason}. Draft WIP PR with progress notes: {url}"
     else:
         body = f"I stopped because {reason}. No PR: {why}. Progress notes are in the session log."
+    if state.get("sub_tickets"):
+        body += f"\n\nSub-tickets created before the stop:\n{sub_tickets_md(state)}"
     post(sid, {"type": "response", "body": body})
+
+
+def has_changes(state):
+    """True when the work copy differs from the base, including edits made by run_command."""
+    if not state.get("worktree"):
+        return False
+    try:
+        return changed_lines(state)[0] > 0
+    except Exception:
+        traceback.print_exc()
+        return bool(state.get("files_touched"))
 
 
 def finish_run(state, sid, post, summary):
     """Post the model's summary; if no PR exists, open a WIP PR first (M1)."""
+    tickets = state.get("sub_tickets") or []
+    if tickets and not state.get("pr_url") and not has_changes(state):
+        # ADR 0012: a split is the result; its Sub-tickets each run on their own.
+        noun = "Sub-ticket" if len(tickets) == 1 else "Sub-tickets"
+        body = f"{summary.rstrip()}\n\nSplit into {len(tickets)} {noun}:\n{sub_tickets_md(state)}"
+        if state.get("assumptions"):
+            body += f"\n\n## Assumptions\n{assumptions_md(state)}"
+        post(sid, {"type": "response", "body": body})
+        return
     if not state.get("pr_url"):
         url, why = None, ""
         try:
@@ -1051,6 +1271,9 @@ def finish_run(state, sid, post, summary):
         summary = summary.rstrip()
         summary += (f"\n\nDraft WIP PR with progress notes: {url}" if url
                     else f"\n\nNo PR opened: {why}")
+    if tickets:
+        # Edits were made, so the WIP fallback still runs; list the split too.
+        summary = summary.rstrip() + f"\n\nSub-tickets from this run:\n{sub_tickets_md(state)}"
     post(sid, {"type": "response", "body": summary})
 
 
@@ -1135,15 +1358,55 @@ def user_text_from_prompted(event):
     return (act.get("content") or {}).get("body") or act.get("body") or ""
 
 
+def parent_was_approved(issue_ref):
+    """ADR 0007: Familiar's own delegation is allowed only under a delegated parent."""
+    if not issue_ref:
+        return False
+    try:
+        issue = (linear_gql(PARENT_Q, {"id": issue_ref}) or {}).get("issue") or {}
+    except Exception:
+        traceback.print_exc()
+        return False
+    parent = issue.get("parent") or {}
+    approved = approved_parents()
+    return bool((parent.get("id") in approved) or
+                (parent.get("identifier") and parent["identifier"] in approved))
+
+
+def familiar_is_app_user(session):
+    """True when the session's appUser is Familiar's own Linear user (ADR 0007/0012)."""
+    app_user = session.get("appUser")
+    if isinstance(app_user, dict):
+        app_user = app_user.get("id")
+    return bool(app_user) and app_user == familiar_user_id()
+
+
 def new_session(sid, event, post=None):
     """Start gates + router. Return True when the loop may run."""
     post = post or post_activity
     session = event.get("agentSession") or {}
     issue = session.get("issue") or {}
     who = actor_id(event)
-    if ALLOWED_ACTOR_IDS and who not in ALLOWED_ACTOR_IDS:
+    allowed = not ALLOWED_ACTOR_IDS or who in ALLOWED_ACTOR_IDS
+    if ALLOWED_ACTOR_IDS and not allowed:
+        # ADR 0007/0012: Familiar delegating to itself. Linear sends creator null with
+        # appUser Familiar; accept creatorId == Familiar too, in case Linear fills it.
+        familiar_id = familiar_user_id()
+        self_delegated = bool(familiar_id) and (
+            who == familiar_id or
+            (session.get("creator") is None and familiar_is_app_user(session)))
+        if self_delegated:
+            allowed = parent_was_approved(issue.get("id") or issue.get("identifier"))
+        elif not who:
+            log(f"session {sid[:8]}: unknown app user {session.get('appUser')!r}")
+            post(sid, {"type": "response",
+                       "body": "I only take sessions from Alex or Familiar. I did not start."})
+            return False
+    if not allowed:
         log(f"session {sid[:8]}: actor {who!r} not allowed")
-        post(sid, {"type": "response", "body": "I only take tasks from Alex. I did not start."})
+        body = ("I only take tasks from Alex. I did not start." if who else
+                "I may only take a Sub-ticket when its parent Ticket was delegated by Alex. I did not start.")
+        post(sid, {"type": "response", "body": body})
         return False
     if not ALLOWED_ACTOR_IDS:
         log(f"session {sid[:8]}: ALLOWED_ACTOR_IDS empty - actor gate off (actor={who!r})")
@@ -1151,6 +1414,9 @@ def new_session(sid, event, post=None):
     if refusal:
         post(sid, {"type": "response", "body": refusal})
         return False
+    if who in ALLOWED_ACTOR_IDS:
+        # Record the delegation so a Sub-ticket under this Ticket may be self-delegated.
+        approve_parent(issue.get("id"), issue.get("identifier", ""))
     context = event.get("promptContext") or (
         f"Issue {issue.get('identifier', '')}: {issue.get('title', '')}\n\n{issue.get('description', '')}")
     ticket_message = {"role": "user", "content": context}
@@ -1197,6 +1463,8 @@ def handle_event(event, chat=None, post=None):
                 why = "the WIP PR could not be opened"
             body += (f"\n\nDraft WIP PR with progress notes: {url}" if url
                      else f"\n\nNo PR opened: {why}")
+            if sid in sessions and sessions[sid].get("sub_tickets"):
+                body += f"\n\nSub-tickets created before the error:\n{sub_tickets_md(sessions[sid])}"
             post(sid, {"type": "error", "body": body})
         finally:
             if sid in sessions:
