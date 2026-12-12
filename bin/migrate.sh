@@ -20,7 +20,7 @@ for a in "$@"; do
 done
 
 HERE="${0:A:h:h}"                                   # .../agents/familiar - linear/familiar
-HEIM_ROOT="${HERE:h:h:h:h}"                          # .../Obsidian/Heim
+HEIM_ROOT="${HERE:h:h:h}"                            # .../Obsidian/Heim
 OLD="$HOME/Projects/linear-ollama-agent"
 SECRETS="$HOME/.secrets"
 ENV_NEW="$SECRETS/familiar.env"

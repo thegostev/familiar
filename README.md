@@ -17,7 +17,7 @@ Docs and decisions live one folder up: `../README.md`, `../docs/adr/`.
 
 | What | Where |
 |---|---|
-| Code (this repo) | `Heim/Heim/agents/familiar - linear/familiar/` |
+| Code (this repo) | `Heim/agents/familiar - linear/familiar/` |
 | Secrets + settings | `~/.secrets/familiar.env` (0600) - never in the vault |
 | Repo registry + gates | `repos.toml` (here; the model cannot edit it) |
 | Coding rules for the model | `rules.md` |
