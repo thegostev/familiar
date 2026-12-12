@@ -977,10 +977,24 @@ def compose_pr_body(state, body, *, wip=False, progress=""):
 
 
 def commit_as_familiar(wt, message):
-    """Stage everything and commit with the Familiar author (D5: every commit, not only the first)."""
+    """Stage everything and commit with the Familiar author (D5: every commit, not only the first).
+
+    Return (ok, output). A repo's own hooks can refuse the commit; callers must not push then.
+    """
     sh(["git", "add", "-A"], wt)
     # D5: an email not tied to Alex's GitHub account, so commits show as Familiar.
-    return sh(["git", "commit", "-m", message, "--author", f"Familiar <{FAMILIAR_EMAIL}>"], wt)
+    code, out = sh(["git", "commit", "-m", message, "--author", f"Familiar <{FAMILIAR_EMAIL}>"], wt)
+    return code == 0 or "nothing to commit" in out, out
+
+
+def wip_message(state, reason):
+    """A WIP commit message that passes common commit-msg hooks (conventional type + issue id)."""
+    ident = (state.get("issue") or {}).get("identifier", "")
+    return f"chore(wip): {reason}" + (f"\n\nRefs {ident}" if ident else "")
+
+
+def refused(out, wt):
+    return f"the commit was refused, so nothing was pushed ({clip(out, 400)}). The work stays in the work copy {wt} on the Mac mini"
 
 
 def branch_url(state):
@@ -1011,14 +1025,18 @@ def tool_open_pull_request(state, title, body, **_):
     wt = state["worktree"]
     full_body = compose_pr_body(state, body)
     if state.get("pr_url"):
-        commit_as_familiar(wt, title)
+        ok, out = commit_as_familiar(wt, title)
+        if not ok:
+            return f"Commit refused, nothing pushed. Fix the cause and call open_pull_request again: {clip(out, 1500)}"
         code, out = sh(["git", "push", "origin", state["branch"]], wt, timeout=180)
         if code != 0:
             return f"Push failed: {out}"
         ok, err = edit_draft_pr(wt, state["pr_url"], title, full_body)
         return (f"Pushed new commits to the existing PR {state['pr_url']}" if ok
                 else f"Pushed new commits, but could not update the PR body: {err}")
-    commit_as_familiar(wt, title)
+    ok, out = commit_as_familiar(wt, title)
+    if not ok:
+        return f"Commit refused, nothing pushed. Fix the cause and call open_pull_request again: {clip(out, 1500)}"
     code, ahead = sh(["git", "rev-list", "--count", f"origin/{state['base']}..HEAD"], wt)
     if code != 0 or ahead.strip() == "0":
         return "Nothing to publish: no changes compared with the base branch."
@@ -1068,18 +1086,24 @@ def open_wip_pr(state, sections, progress, reason):
     if total > limit:
         # ADR 0013: over the limit, push the branch (no PR) so the work is never local-only.
         hint = "" if state.get("sub_tickets") else "; split it with create_sub_ticket"
-        commit_as_familiar(wt, f"WIP: {reason}")
+        ok, out = commit_as_familiar(wt, wip_message(state, reason))
+        if not ok:
+            return None, f"the change is {total} lines, over the {limit}-line limit{hint}. {refused(out, wt)}"
         code, out = sh(["git", "push", "-u", "origin", state["branch"]], wt, timeout=180)
         where = (f"the branch is pushed without a PR: {branch_url(state)}" if code == 0
                  else f"the push failed too ({clip(out, 300)}); the work stays in {wt}")
         return None, f"the change is {total} lines, over the {limit}-line limit{hint}. {where}"
     if state.get("pr_url"):
-        commit_as_familiar(wt, f"WIP: {reason}")
+        ok, out = commit_as_familiar(wt, wip_message(state, reason))
+        if not ok:
+            return None, refused(out, wt)
         code, out = sh(["git", "push", "origin", state["branch"]], wt, timeout=180)
         return (state["pr_url"], "") if code == 0 else (None, f"push failed: {out}")
     if not names:
         return None, "no file changed yet"
-    commit_as_familiar(wt, f"WIP: {reason}")
+    ok, out = commit_as_familiar(wt, wip_message(state, reason))
+    if not ok:
+        return None, refused(out, wt)
     code, ahead = sh(["git", "rev-list", "--count", f"origin/{base}..HEAD"], wt)
     if code != 0 or ahead.strip() == "0":
         return None, "there are no commits to publish"

@@ -157,3 +157,62 @@ def test_no_changed_file_still_ends_with_a_note_only(srv, state):
     url, why = srv.open_wip_pr(state, "s", "p", "the Budget ran out")
     assert url is None and "no file changed" in why
     assert not on_origin(state)
+
+
+# ---------- D3: a repo's own commit hooks must not leave an empty pushed branch ----------
+
+def install_hook(wt, tmp_path, name, script):
+    hooks = tmp_path / "hooks"
+    hooks.mkdir(exist_ok=True)
+    hook = hooks / name
+    hook.write_text("#!/bin/sh\n" + script)
+    hook.chmod(0o755)
+    subprocess.run(["git", "config", "core.hooksPath", str(hooks)], cwd=wt, check=True)
+
+
+def remote_has_file(state, name):
+    wt = state["worktree"]
+    subprocess.run(["git", "fetch", "-q", "origin", state["branch"]], cwd=wt, check=True)
+    out = subprocess.run(["git", "ls-tree", "--name-only", "FETCH_HEAD"], cwd=wt,
+                         capture_output=True, text=True).stdout.split()
+    return name in out
+
+
+# Like thegostev/spotify-transcriber: conventional type in the subject and a LAG id.
+CONVENTIONAL_HOOK = ('head -1 "$1" | grep -Eq "^(feat|fix|chore|docs|test)(\\(.+\\))?: " '
+                     '&& grep -Eq "LAG-[0-9]+" "$1"\n')
+
+
+def test_over_limit_wip_commit_passes_a_conventional_commit_hook(srv, state, tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "create_draft_pr", lambda *a: (None, "must not be called"))
+    install_hook(state["worktree"], tmp_path, "commit-msg", CONVENTIONAL_HOOK)
+    srv.tool_write_file(state, "big.py", "x = 1\n" * 30)
+    url, why = srv.open_wip_pr(state, "s", "p", "the Budget ran out")
+    assert url is None
+    assert remote_has_file(state, "big.py"), why
+
+
+def test_refused_commit_is_reported_and_nothing_is_pushed(srv, state, tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "create_draft_pr", lambda *a: (None, "must not be called"))
+    install_hook(state["worktree"], tmp_path, "pre-commit", "echo 'size check failed' >&2; exit 1\n")
+    srv.tool_write_file(state, "big.py", "x = 1\n" * 30)
+    url, why = srv.open_wip_pr(state, "s", "p", "the Budget ran out")
+    assert url is None
+    assert not on_origin(state)
+    assert "pushed without a PR" not in why
+    assert "commit" in why and "size check failed" in why
+    assert state["worktree"] in why
+
+
+def test_follow_up_with_refused_commit_does_not_claim_a_push(srv, state, tmp_path, monkeypatch):
+    monkeypatch.setattr(srv, "create_draft_pr", lambda *a: ("https://github.com/x/demo/pull/4", ""))
+    monkeypatch.setattr(srv, "edit_draft_pr", lambda *a: (True, ""))
+    srv.tool_write_file(state, "new.py", "x = 1\n")
+    srv.tool_run_checks(state)
+    assert "Draft PR opened" in srv.tool_open_pull_request(state, "feat: t LAG-1", GOOD_BODY)
+    install_hook(state["worktree"], tmp_path, "pre-commit", "echo 'hook said no' >&2; exit 1\n")
+    srv.tool_write_file(state, "more.py", "y = 2\n")
+    srv.tool_run_checks(state)
+    out = srv.tool_open_pull_request(state, "feat: t2 LAG-1", GOOD_BODY)
+    assert "Pushed new commits" not in out
+    assert "hook said no" in out
