@@ -307,7 +307,8 @@ def test_self_delegation_allowed_for_an_approved_parent(srv, monkeypatch, tmp_pa
     monkeypatch.setattr(srv, "linear_gql",
                         lambda q, v=None: {"issue": {"id": "child-id", "parent": {"id": "parent-id"}}})
     monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
-    monkeypatch.setattr(srv, "tool_start_work", lambda st, repo: "Work copy ready")
+    monkeypatch.setattr(srv, "tool_start_work",
+                        lambda st, repo: st.update(worktree="/tmp/wt") or "Work copy ready")
     posted = []
     assert srv.new_session("s-self-ok", session_event(), post=lambda sid, c: posted.append(c)) is True
     assert not any("only take" in (c.get("body") or "") for c in posted)
@@ -370,7 +371,8 @@ def test_self_delegation_with_a_creator_id_is_allowed_when_it_is_familiar(srv, m
     monkeypatch.setattr(srv, "linear_gql",
                         lambda q, v=None: {"issue": {"id": "child-id", "parent": {"id": "parent-id"}}})
     monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
-    monkeypatch.setattr(srv, "tool_start_work", lambda st, repo: "Work copy ready")
+    monkeypatch.setattr(srv, "tool_start_work",
+                        lambda st, repo: st.update(worktree="/tmp/wt") or "Work copy ready")
     ev = session_event(creator_id="fam-user")
     assert srv.new_session("s-cid", ev, post=lambda sid, c: None) is True
 
@@ -383,7 +385,8 @@ def test_a_nested_app_user_object_is_still_accepted(srv, monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "linear_gql",
                         lambda q, v=None: {"issue": {"id": "child-id", "parent": {"id": "parent-id"}}})
     monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
-    monkeypatch.setattr(srv, "tool_start_work", lambda st, repo: "Work copy ready")
+    monkeypatch.setattr(srv, "tool_start_work",
+                        lambda st, repo: st.update(worktree="/tmp/wt") or "Work copy ready")
     ev = {"agentSession": {"id": "s-nested", "issue": {"id": "child-id", "identifier": "LAG-2"},
                            "appUser": {"id": "fam-user"}}}
     assert srv.new_session("s-nested", ev, post=lambda sid, c: None) is True
@@ -416,7 +419,8 @@ def test_an_allowlisted_actor_approves_the_ticket_it_delegates(srv, monkeypatch,
     monkeypatch.setattr(srv, "APPROVALS_PATH", tmp_path / "approved.json")
     monkeypatch.setattr(srv, "linear_gql", lambda q, v=None: {"issue": {"id": "ticket-9"}})
     monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
-    monkeypatch.setattr(srv, "tool_start_work", lambda st, repo: "Work copy ready")
+    monkeypatch.setattr(srv, "tool_start_work",
+                        lambda st, repo: st.update(worktree="/tmp/wt") or "Work copy ready")
     ev = {"agentSession": {"id": "s-alex", "creatorId": "alex",
                            "issue": {"id": "ticket-9", "identifier": "LAG-9", "title": "T"}}}
     assert srv.new_session("s-alex", ev, post=lambda sid, c: None) is True

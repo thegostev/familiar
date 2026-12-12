@@ -610,6 +610,24 @@ def prepare_stack(state):
     return summary
 
 
+def branch_exists(src, branch):
+    """True when the branch is in the local repo or on origin (after the fetch)."""
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        if sh(["git", "rev-parse", "--verify", "--quiet", ref], src)[0] == 0:
+            return True
+    return False
+
+
+def free_branch(src, branch, limit=50):
+    """D1 (ADR 0013): a rerun on the same issue gets familiar/<id>-<slug>-2, -3, ..."""
+    if not branch_exists(src, branch):
+        return branch, ""
+    for n in range(2, limit + 1):
+        if not branch_exists(src, f"{branch}-{n}"):
+            return f"{branch}-{n}", f"-{n}"
+    raise ValueError(f"no free branch name for {branch} after {limit} tries")
+
+
 def tool_start_work(state, repo, **_):
     if state.get("worktree"):
         return f"Already working in {state['repo']} on branch {state['branch']}."
@@ -623,8 +641,8 @@ def tool_start_work(state, repo, **_):
     base = base if code == 0 and base else "origin/main"
     issue = state.get("issue") or {}
     ident = (issue.get("identifier") or "task").lower()
-    branch = f"familiar/{ident}-{slug(issue.get('title', ''))}".rstrip("-")
-    dest = WORK_ROOT / f"{ident}-{repo}-{int(time.time())}"
+    branch, suffix = free_branch(src, f"familiar/{ident}-{slug(issue.get('title', ''))}".rstrip("-"))
+    dest = WORK_ROOT / f"{ident}{suffix}-{repo}-{int(time.time())}"
     WORK_ROOT.mkdir(parents=True, exist_ok=True)
     code, out = sh(["git", "worktree", "add", "-b", branch, str(dest), base], src, timeout=120)
     if code != 0:
@@ -957,6 +975,19 @@ def compose_pr_body(state, body, *, wip=False, progress=""):
     return "\n".join(parts)
 
 
+def commit_as_familiar(wt, message):
+    """Stage everything and commit with the Familiar author (D5: every commit, not only the first)."""
+    sh(["git", "add", "-A"], wt)
+    _, email = sh(["git", "config", "user.email"], wt)
+    return sh(["git", "commit", "-m", message, "--author",
+               f"Familiar <{email or 'familiar@localhost'}>"], wt)
+
+
+def branch_url(state):
+    gh = REGISTRY.get(state.get("repo", ""), {}).get("github")
+    return f"https://github.com/{gh}/tree/{state['branch']}" if gh else f"branch {state['branch']}"
+
+
 def create_draft_pr(worktree, base, branch, title, body):
     """Create a draft PR. Return (url, error). Tests replace this function."""
     code, out = sh(["gh", "pr", "create", "--draft", "--base", base, "--head", branch,
@@ -980,17 +1011,14 @@ def tool_open_pull_request(state, title, body, **_):
     wt = state["worktree"]
     full_body = compose_pr_body(state, body)
     if state.get("pr_url"):
-        sh(["git", "add", "-A"], wt)
-        sh(["git", "commit", "-m", title], wt)
+        commit_as_familiar(wt, title)
         code, out = sh(["git", "push", "origin", state["branch"]], wt, timeout=180)
         if code != 0:
             return f"Push failed: {out}"
         ok, err = edit_draft_pr(wt, state["pr_url"], title, full_body)
         return (f"Pushed new commits to the existing PR {state['pr_url']}" if ok
                 else f"Pushed new commits, but could not update the PR body: {err}")
-    sh(["git", "add", "-A"], wt)
-    _, email = sh(["git", "config", "user.email"], wt)
-    sh(["git", "commit", "-m", title, "--author", f"Familiar <{email or 'familiar@localhost'}>"], wt)
+    commit_as_familiar(wt, title)
     code, ahead = sh(["git", "rev-list", "--count", f"origin/{state['base']}..HEAD"], wt)
     if code != 0 or ahead.strip() == "0":
         return "Nothing to publish: no changes compared with the base branch."
@@ -1034,19 +1062,24 @@ def open_wip_pr(state, sections, progress, reason):
     limit = int(REGISTRY.get(state.get("repo", ""), {}).get("max_changed_lines", 400))
     bad = [f for f in names if is_protected(state, f)]
     if bad:
-        return None, f"protected paths changed ({', '.join(bad)}), so no PR was opened"
+        # ADR 0013: a pushed protected change (e.g. .github/) can run CI, so it stays local.
+        return None, (f"protected paths changed ({', '.join(bad)}), so nothing was pushed. "
+                      f"The work stays in the work copy {wt} on the Mac mini")
     if total > limit:
+        # ADR 0013: over the limit, push the branch (no PR) so the work is never local-only.
         hint = "" if state.get("sub_tickets") else "; split it with create_sub_ticket"
-        return None, f"the change is {total} lines, over the {limit}-line limit{hint}"
+        commit_as_familiar(wt, f"WIP: {reason}")
+        code, out = sh(["git", "push", "-u", "origin", state["branch"]], wt, timeout=180)
+        where = (f"the branch is pushed without a PR: {branch_url(state)}" if code == 0
+                 else f"the push failed too ({clip(out, 300)}); the work stays in {wt}")
+        return None, f"the change is {total} lines, over the {limit}-line limit{hint}. {where}"
     if state.get("pr_url"):
-        sh(["git", "add", "-A"], wt)
-        sh(["git", "commit", "-m", f"WIP: {reason}"], wt)
+        commit_as_familiar(wt, f"WIP: {reason}")
         code, out = sh(["git", "push", "origin", state["branch"]], wt, timeout=180)
         return (state["pr_url"], "") if code == 0 else (None, f"push failed: {out}")
     if not names:
         return None, "no file changed yet"
-    sh(["git", "add", "-A"], wt)
-    sh(["git", "commit", "-m", f"WIP: {reason}"], wt)
+    commit_as_familiar(wt, f"WIP: {reason}")
     code, ahead = sh(["git", "rev-list", "--count", f"origin/{base}..HEAD"], wt)
     if code != 0 or ahead.strip() == "0":
         return None, "there are no commits to publish"
@@ -1437,6 +1470,14 @@ def new_session(sid, event, post=None):
     if repo:
         result = tool_start_work(sessions[sid], repo)
         post_action(sid, ACTION_LABEL["start_work"], repo, result, post=post)
+        if not sessions[sid].get("worktree"):
+            # D1: never run the loop without a work copy.
+            sessions.pop(sid, None)
+            log(f"session {sid[:8]}: start_work failed for {repo}")
+            post(sid, {"type": "response",
+                       "body": f"I could not set up a work copy in {repo}, so I did not start.\n\n"
+                               f"{clip(result, 1500)}"})
+            return False
         sessions[sid]["messages"].append({"role": "tool", "tool_name": "start_work", "content": clip(result, 30000)})
     return True
 

@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 
@@ -80,3 +81,65 @@ def test_follow_up_run_updates_the_pr_body_with_new_assumptions(srv, state, monk
     assert "**Which name?** -> familiar/lag-1" in seen["body"]
 
 
+
+
+# ---------- D5: every Familiar commit has the Familiar author ----------
+
+def last_author(wt):
+    return subprocess.run(["git", "log", "-1", "--format=%an"], cwd=wt,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_follow_up_commit_uses_the_familiar_author(srv, state, monkeypatch):
+    monkeypatch.setattr(srv, "create_draft_pr", lambda *a: ("https://github.com/x/demo/pull/1", ""))
+    monkeypatch.setattr(srv, "edit_draft_pr", lambda *a: (True, ""))
+    srv.tool_write_file(state, "new.py", "x = 1\n")
+    srv.tool_run_checks(state)
+    assert "Draft PR opened" in srv.tool_open_pull_request(state, "t", GOOD_BODY)
+    srv.tool_write_file(state, "more.py", "y = 2\n")
+    srv.tool_run_checks(state)
+    assert "existing PR" in srv.tool_open_pull_request(state, "t2", GOOD_BODY)
+    assert last_author(state["worktree"]) == "Familiar"
+
+
+def test_wip_commit_uses_the_familiar_author(srv, state, monkeypatch):
+    monkeypatch.setattr(srv, "create_draft_pr", lambda *a: ("https://github.com/x/demo/pull/2", ""))
+    srv.tool_write_file(state, "new.py", "x = 1\n")
+    url, why = srv.open_wip_pr(state, "s", "p", "the Budget ran out")
+    assert url, why
+    assert last_author(state["worktree"]) == "Familiar"
+
+
+# ---------- D3: work is never local-only when a WIP PR is refused ----------
+
+def on_origin(state):
+    out = subprocess.run(["git", "ls-remote", "--heads", "origin", state["branch"]],
+                         cwd=state["worktree"], capture_output=True, text=True).stdout
+    return bool(out.strip())
+
+
+def test_over_limit_wip_pushes_the_branch_without_a_pr(srv, state, monkeypatch):
+    def no_pr(*a):
+        raise AssertionError("over the limit must not open a PR")
+
+    monkeypatch.setattr(srv, "create_draft_pr", no_pr)
+    srv.tool_write_file(state, "big.py", "x = 1\n" * 30)
+    url, why = srv.open_wip_pr(state, "s", "p", "the Budget ran out")
+    assert url is None
+    assert on_origin(state)
+    assert f"https://github.com/x/demo/tree/{state['branch']}" in why
+    assert "create_sub_ticket" in why
+
+
+def test_protected_change_is_not_pushed_and_the_note_says_where_it_is(srv, state):
+    (Path(state["worktree"]) / ".github" / "ci.yml").write_text("on: pull_request\n")
+    url, why = srv.open_wip_pr(state, "s", "p", "the Budget ran out")
+    assert url is None
+    assert not on_origin(state)
+    assert ".github/ci.yml" in why and state["worktree"] in why
+
+
+def test_no_changed_file_still_ends_with_a_note_only(srv, state):
+    url, why = srv.open_wip_pr(state, "s", "p", "the Budget ran out")
+    assert url is None and "no file changed" in why
+    assert not on_origin(state)
