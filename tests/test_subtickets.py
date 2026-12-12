@@ -261,6 +261,33 @@ def test_wip_pr_size_still_applies_and_suggests_split(srv, state):
     assert url is None and "create_sub_ticket" in why
 
 
+def test_a_size_refusal_leads_to_sub_tickets_not_a_stop(srv, state, harness, linear, approvals,
+                                                        monkeypatch):
+    """LAG-1248: the refused PR becomes a split, and the Ticket gets the list."""
+    def no_pr(*a):
+        raise AssertionError("a split must not open a PR")
+
+    monkeypatch.setattr(srv, "create_draft_pr", no_pr)
+    body = ("## What changed\nbig change\n\n## Why\nneeded\n\n"
+            "## How Familiar tested it\nchecks pass")
+    h = harness(
+        tool_reply(call("write_file", path="big.py", content="x = 1\n" * 30)),
+        tool_reply(call("run_checks")),
+        tool_reply(call("open_pull_request", title="Big", body=body)),
+        tool_reply(call("create_sub_ticket", title="Slice one",
+                        description="Acceptance: x\nFiles: big.py")),
+        tool_reply(call("finish", summary="Too big for one PR, split it.")),
+    )
+    h.run()
+    refused = next(m["content"] for m in h.tool_messages
+                   if m.get("tool_name") == "open_pull_request")
+    assert "Blocked" in refused and "create_sub_ticket" in refused
+    assert h.model.call_count == 5  # the refusal did not end the run
+    final = h.linear.bodies("response")[-1]
+    assert "LAG-2" in final and "Sub-ticket" in final
+    assert state.get("pr_url") is None
+
+
 # ---------- actor gate: Familiar's own delegation ----------
 
 def session_event(issue_id="child-id", creator_id=None, app_user_id="fam-user"):
@@ -295,6 +322,22 @@ def test_self_delegation_without_an_approved_parent_is_refused(srv, monkeypatch,
     posted = []
     assert srv.new_session("s-self-bad", session_event(), post=lambda sid, c: posted.append(c)) is False
     assert "parent" in posted[0]["body"].lower()
+
+
+def test_self_delegation_does_not_reach_a_sub_ticket_of_a_sub_ticket(srv, monkeypatch, tmp_path):
+    """Depth 1: approving the top Ticket does not authorize a grandchild."""
+    monkeypatch.setattr(srv, "ALLOWED_ACTOR_IDS", {"alex"})
+    monkeypatch.setattr(srv, "APPROVALS_PATH", tmp_path / "approved.json")
+    monkeypatch.setattr(srv, "familiar_user_id", lambda: "fam-user")
+    srv.approve_parent("ticket-id", "LAG-9")
+    monkeypatch.setattr(srv, "linear_gql",
+                        lambda q, v=None: {"issue": {"id": "grandchild-id",
+                                                     "parent": {"id": "child-id",
+                                                                "identifier": "LAG-2"}}})
+    posted = []
+    ev = session_event(issue_id="grandchild-id")
+    assert srv.new_session("s-depth-2", ev, post=lambda sid, c: posted.append(c)) is False
+    assert "only take" in posted[0]["body"]
 
 
 def test_self_delegation_without_a_parent_is_refused(srv, monkeypatch, tmp_path):

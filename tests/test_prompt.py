@@ -54,6 +54,13 @@ def test_load_guide_refuses_stack_guides_and_unknown_names(srv, tmp_path, monkey
         assert "Unknown guide" in srv.tool_load_guide({}, name)
 
 
+def test_load_guide_serves_the_split_guide(srv):
+    text = srv.tool_load_guide({}, "split")
+    assert "Unknown guide" not in text
+    assert "create_sub_ticket" in text
+    assert "acceptance" in text.lower()
+
+
 def test_allowed_guides_exist_in_the_code_repo(srv):
     for name in srv.GUIDES:
         guide = srv.GUIDES_DIR / f"{name}.md"
