@@ -39,6 +39,8 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
 - A `[WIP]` PR needs at least one changed file; a run that only explored ends with Linear progress notes (ADR 0008).
 - A refused WIP PR: over the size limit pushes the branch without a PR; a protected-path
   change is never pushed and stays in the work copy (ADR 0013).
+- Target repos may have their own git hooks. WIP commits use `chore(wip): <reason>` + `Refs <id>`;
+  a refused commit is reported and never followed by a push.
 - A rerun on the same issue gets a new branch `familiar/<id>-<slug>-2`, `-3`, ... (ADR 0013).
 - Stack setup is per worktree and serial inside `start_work`; a large `npm ci` can take
   minutes before the first model call (ADR 0009).
