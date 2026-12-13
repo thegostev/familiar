@@ -40,7 +40,8 @@ ENV_PATH = Path(os.environ.get("FAMILIAR_ENV", "~/.secrets/familiar.env")).expan
 # The Registry is shared with Nightly and lives outside both code repos (ADR 0004):
 # Heim/agents/repos.toml. FAMILIAR_REGISTRY in the environment or secrets file overrides.
 _DEFAULT_REGISTRY = HERE.parents[2] / "agents" / "repos.toml" if len(HERE.parents) > 2 else HERE / "repos.toml"
-RULES_PATH = HERE / "rules.md"
+# ADR 0006/0010: Guides and rules are shared with Nightly and live next to the Registry.
+_DEFAULT_GUIDES = HERE.parents[2] / "agents" / "guides" if len(HERE.parents) > 2 else HERE / "guides"
 LINEAR_API = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"
 READY_LABEL = "ready-for-agent"
@@ -103,7 +104,9 @@ FAMILIAR_EMAIL = cfg("FAMILIAR_EMAIL", "fam@thegostev.com")
 STATE_DIR = Path(cfg("STATE_DIR", "~/Library/Application Support/familiar")).expanduser()
 # ADR 0006/0010: Guides live here, not in Heim skills; a Stack guide is injected by
 # language and never loaded by name. `split` joins the allowlist with Sub-tickets (ADR 0012).
-GUIDES_DIR = HERE / "guides"
+GUIDES_DIR = Path(os.environ.get("FAMILIAR_GUIDES") or ENV.get("FAMILIAR_GUIDES")
+                  or str(_DEFAULT_GUIDES)).expanduser()
+RULES_PATH = GUIDES_DIR / "rules.md"
 GUIDES = {g.strip() for g in cfg("GUIDES", "tdd,debug,heim,split").split(",") if g.strip()}
 ALLOWED_ACTOR_IDS = {a.strip() for a in cfg("ALLOWED_ACTOR_IDS").split(",") if a.strip()}
 MAX_STEPS = int(cfg("MAX_STEPS", "150"))

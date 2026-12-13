@@ -31,7 +31,7 @@ Docs and decisions live one folder up: `../README.md`, `../docs/adr/`.
 | Code (this repo) | `Heim/agents/familiar - linear/familiar/` |
 | Secrets + settings | `~/.secrets/familiar.env` (0600) - never in the vault |
 | Repo registry + gates | `Heim/agents/repos.toml` (shared with Nightly; the model cannot edit it) |
-| Coding rules for the model | `rules.md` (cross-language) + `guides/*.md` (per language) |
+| Coding rules for the model | `Heim/agents/guides/`: `rules.md` (cross-language) + one Guide per language (shared with Nightly) |
 | Stack Scripts | `bin/detect-stack`, `bin/setup-worktree` (stdlib, JSON, `--dry-run`) |
 | Sessions | `~/Library/Application Support/familiar/sessions/` |
 | Logs | `~/Library/Logs/familiar/` |
@@ -93,8 +93,8 @@ Override with `setup = "<command>"` in the shared Registry (passed to the Script
 `setup = false`. Install directories
 are written to the clone's `.git/info/exclude`, so they never enter a PR. Checks and
 commands run with `.venv/bin` and `node_modules/.bin` on PATH. A Stack guide
-(`guides/python.md`, `go.md`, `typescript.md`) is injected into the system prompt and
-survives Compaction. A setup failure is reported, not fatal.
+(`Heim/agents/guides/python.md`, `go.md`, `typescript.md`) is injected into the system
+prompt and survives Compaction. A setup failure is reported, not fatal.
 
 ## Prompt and Guides (M3)
 
@@ -106,7 +106,7 @@ The model-facing surface is deliberately small (ADR 0010):
   access or a secret is missing, or a change would alter public behavior the Ticket did not
   ask for. The reply resumes the session. Every other decision is a `record_assumption` line
   in the PR.
-- `load_guide` serves only the method Guides in `guides/` (`tdd`, `debug`, `heim`, `split`).
+- `load_guide` serves only the method Guides in the shared `Heim/agents/guides/` (`tdd`, `debug`, `heim`, `split`).
   Stack guides are injected by language and cannot be loaded by name.
 - Dependencies are added when the work needs them and justified in the PR body.
 - Every tool description is one line (≤100 characters) and every parameter has a one-line
