@@ -29,8 +29,10 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
   labels, project and delegate, and enforces depth 1 and five per parent (ADR 0012).
   Tests live in `tests/test_subtickets.py`.
 - Errands (a non-dev `agent:<kind>` label) load the shared `Heim/agents/kindslib.py` and
-  `kinds.yaml`, never start a Work copy or a PR, and end with one Result comment plus
-  `agent:done` or questions plus `needs-info`. Tests live in `tests/test_errands.py`.
+  `kinds.yaml`, never start a Work copy or a PR, list and call the tools on the shared
+  MCP server in `Heim/agents/tools/`, and end with one Result comment posted through
+  that server plus `agent:done` or questions plus `needs-info`. Tests live in
+  `tests/test_errands.py`.
 
 ## Known gaps
 

@@ -13,17 +13,88 @@ import pytest
 
 
 class ScriptedChat:
-    """Replaces the model call; records messages and returns scripted text."""
+    """Replaces the model call; records messages/tools and returns scripted replies.
 
-    def __init__(self, *texts):
-        self.texts = list(texts)
+    A reply is a string (one answer) or a dict (e.g. one with `tool_calls`).
+    """
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
         self.requests = []
+        self.tools = []
 
-    def __call__(self, messages):
-        self.requests.append(messages)
-        if not self.texts:
+    def __call__(self, messages, tools=None):
+        self.requests.append(list(messages))
+        self.tools.append(tools or [])
+        if not self.replies:
             raise AssertionError("the Errand called the model more times than scripted")
-        return self.texts.pop(0)
+        reply = self.replies.pop(0)
+        if isinstance(reply, str):
+            return {"content": reply}
+        return reply
+
+
+class ScriptedToolClient:
+    """The shared MCP server's interface, held in memory for the Errand tests.
+
+    It applies the same writes as the real server (comment, Document, label,
+    Result comment + agent:done) to the fake Linear, so the test asserts what
+    reached Linear, not the server's internals.
+    """
+
+    TOOLS = [
+        ("web_search", "Search the web read-only and return results with source and date."),
+        ("web_fetch", "Fetch one URL read-only and return its text and links."),
+        ("linear_comment", "Post one comment on this Errand's own issue."),
+        ("linear_document", "Create one Linear Document on this Errand's own issue."),
+        ("linear_label_add", "Add one label to this Errand's own issue."),
+        ("result_comment", "Post the one Result comment and add agent:done."),
+    ]
+
+    def __init__(self, linear):
+        self.linear = linear
+        self.calls = []
+
+    def list_tools(self):
+        return [{"name": name, "description": description,
+                 "inputSchema": {"type": "object", "properties": {}}}
+                for name, description in self.TOOLS]
+
+    def call_tool(self, name, arguments=None):
+        arguments = arguments or {}
+        self.calls.append((name, dict(arguments)))
+        issue = self.linear.issue_data["issue"]
+        if name == "linear_comment":
+            self.linear.comments.append(arguments["body"])
+            self.linear.writes.append(("comment", arguments["body"]))
+            return "posted"
+        if name == "linear_label_add":
+            self._add_label(issue, arguments["label"])
+            return f"Label added: {arguments['label']}"
+        if name == "linear_document":
+            self.linear.documents.append(dict(arguments))
+            return "https://linear.app/lage/document/long-notes"
+        if name == "result_comment":
+            self.linear.comments.append("<!-- agent:result -->\n" + arguments["body"])
+            self.linear.writes.append(("comment", arguments["body"]))
+            self._add_label(issue, "agent:done")
+            return "Result comment posted and agent:done added."
+        if name in ("web_search", "web_fetch"):
+            return "web result (2026-03-14, example.com)"
+        raise AssertionError(f"unexpected tool call {name}")
+
+    def _add_label(self, issue, name):
+        known = {"agent:done": "lbl-done", "needs-info": "lbl-info",
+                 "agent:summarize": "lbl-summarize"}
+        label_id = known.get(name, "lbl-" + name.split(":")[-1])
+        current = [node["id"] for node in issue["labels"]["nodes"]]
+        if label_id not in current:
+            issue["labels"]["nodes"].append({"id": label_id, "name": name})
+            current.append(label_id)
+        self.linear.writes.append(("update", issue["id"], {"labelIds": current}))
+
+    def close(self):
+        pass
 
 
 class FakeLinear:
@@ -108,13 +179,14 @@ def linear(srv, monkeypatch):
     return fake
 
 
-def run_errand(srv, linear, chat, event=None):
+def run_errand(srv, linear, chat, event=None, tool_client=None):
     """Drive one delegated Errand through the start gate; return the activities."""
     posted = []
+    client = tool_client or ScriptedToolClient(linear)
     handled = srv.new_session("s1", event or webhook_event(),
                               post=lambda sid, content: posted.append(content),
-                              chat=chat)
-    return handled, posted
+                              chat=chat, tool_client=client)
+    return handled, posted, client
 
 
 def test_a_delegated_summarize_errand_posts_one_result_and_agent_done(srv, linear):
@@ -127,7 +199,7 @@ def test_a_delegated_summarize_errand_posts_one_result_and_agent_done(srv, linea
         "- Not verified: the current price.\n"
         "- Assumed: Alex wants the notes for work.")
 
-    handled, posted = run_errand(srv, linear, chat)
+    handled, posted, client = run_errand(srv, linear, chat)
     assert handled is False                    # the dev loop must not run
 
     assert len(linear.claim_comments()) == 1
@@ -153,7 +225,7 @@ def test_an_errand_never_starts_a_work_copy_or_a_pr(srv, linear, monkeypatch):
     monkeypatch.setattr(srv, "tool_start_work", refuse)
     monkeypatch.setattr(srv, "create_draft_pr", refuse)
 
-    handled, _ = run_errand(srv, linear, ScriptedChat("**Verdict:** Done."))
+    handled, _, client = run_errand(srv, linear, ScriptedChat("**Verdict:** Done."))
     assert handled is False
     assert len(linear.result_comments()) == 1
 
@@ -162,15 +234,16 @@ def test_a_missing_input_asks_and_adds_needs_info(srv, linear):
     question = ("NIGHTLY_NEEDS_INFO:\n"
                 "- Which course URL should I use?\n"
                 "- Do you want notes or an outline?")
-    handled, posted = run_errand(srv, linear, ScriptedChat(question))
+    handled, posted, client = run_errand(srv, linear, ScriptedChat(question))
     assert handled is False
 
     assert linear.result_comments() == []               # no Result, no agent:done
     assert len(linear.comments) == 2                    # claim + questions
     assert "Which course URL should I use?" in linear.comments[-1]
     updates = [write[2] for write in linear.writes if write[0] == "update"]
-    assert updates[-1]["stateId"] == "st-todo"
-    assert "lbl-info" in updates[-1]["labelIds"]
+    assert updates[-1]["stateId"] == "st-todo"          # back to Todo
+    label_updates = [upd for upd in updates if "labelIds" in upd]
+    assert "lbl-info" in label_updates[-1]["labelIds"]  # added through the server
     assert not any("lbl-done" in (upd.get("labelIds") or []) for upd in updates)
     assert "needs-info" in posted[-1]["body"]
 
@@ -179,7 +252,7 @@ def test_a_delegated_issue_with_agent_done_is_refused_with_a_short_comment(srv, 
     fake = FakeLinear(errand_issue(labels=("agent:summarize", "agent:done")))
     monkeypatch.setattr(srv, "linear_gql", fake)
 
-    handled, posted = run_errand(srv, fake, ScriptedChat())
+    handled, posted, client = run_errand(srv, fake, ScriptedChat())
     assert handled is False
     assert fake.comments == []
     assert fake.writes == []
@@ -211,6 +284,64 @@ def test_the_prompt_carries_the_kind_blocks_guardrails_and_issue(srv, linear):
     assert "Errand output" in prompt                    # Heim/guardrails/errand-output.md
     assert "LAG-2: A course" in prompt
     assert "https://example.com/course" in prompt
+
+
+def test_the_errand_lists_the_server_tools_with_their_instructions(srv, linear):
+    chat = ScriptedChat("**Verdict:** Done.")
+    _, _, client = run_errand(srv, linear, chat)
+
+    # The model saw the tool list the server returned, instruction included.
+    specs = chat.tools[0]
+    names = {spec["function"]["name"] for spec in specs}
+    assert names == {"web_search", "web_fetch", "linear_comment",
+                     "linear_document", "linear_label_add", "result_comment"}
+    assert all(spec["function"]["description"].strip() for spec in specs)
+    assert [name for name, _ in client.calls][-1] == "result_comment"
+
+
+def test_a_research_errand_searches_and_fetches_through_the_server(srv, linear):
+    chat = ScriptedChat(
+        {"content": "", "tool_calls": [{"function": {
+            "name": "web_search", "arguments": {"query": "a course"}}}]},
+        {"content": "", "tool_calls": [{"function": {
+            "name": "web_fetch",
+            "arguments": {"url": "https://example.com/course"}}}]},
+        "**Verdict:** Sourced.\n"
+        "- A fact (2026-03-14, example.com).\n\n"
+        "**Gaps / assumptions:**\n- Not verified: price.\n- Assumed: notes.")
+    handled, posted, client = run_errand(srv, linear, chat)
+
+    assert handled is False
+    web_calls = [(name, args) for name, args in client.calls
+                 if name in ("web_search", "web_fetch")]
+    assert [name for name, _ in web_calls] == ["web_search", "web_fetch"]
+    assert web_calls[0][1] == {"query": "a course"}
+    assert web_calls[1][1] == {"url": "https://example.com/course"}
+    assert len(linear.result_comments()) == 1
+    assert "Sourced." in linear.result_comments()[0]
+
+
+def test_a_refused_tool_call_is_feedback_not_a_crash(srv, linear):
+    client = ScriptedToolClient(linear)
+    original = client.call_tool
+
+    def refuse(name, arguments=None):
+        if name == "web_search":
+            client.calls.append((name, arguments or {}))
+            raise RuntimeError("Refused by the Gates: web_search needs web:read")
+        return original(name, arguments)
+    client.call_tool = refuse
+    chat = ScriptedChat(
+        {"content": "", "tool_calls": [{"function": {
+            "name": "web_search", "arguments": {"query": "x"}}}]},
+        "**Verdict:** Worked without the web.")
+    handled, posted, _ = run_errand(srv, linear, chat, tool_client=client)
+
+    assert handled is False
+    second_turn = chat.requests[1][-1]
+    assert second_turn["role"] == "tool"
+    assert "Refused by the Gates" in second_turn["content"]
+    assert len(linear.result_comments()) == 1
 
 
 def test_a_dev_ticket_still_uses_the_dev_flow(srv, monkeypatch):

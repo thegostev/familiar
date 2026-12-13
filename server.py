@@ -51,6 +51,10 @@ _DEFAULT_GUIDES = HERE.parents[2] / "agents" / "guides" if len(HERE.parents) > 2
 _DEFAULT_KINDSLIB = HERE.parents[1] / "kindslib.py" if len(HERE.parents) > 1 else HERE / "kindslib.py"
 _DEFAULT_KINDS = HERE.parents[1] / "kinds.yaml" if len(HERE.parents) > 1 else HERE / "kinds.yaml"
 _DEFAULT_AGENT_GUARDRAILS = HERE.parents[2] / "guardrails" if len(HERE.parents) > 2 else HERE / "guardrails"
+# LAG-1290 / ADR 0003: Errands list and call their tools on the shared Heim MCP server.
+_DEFAULT_TOOL_SERVER = HERE.parents[1] / "tools" / "server.py" if len(HERE.parents) > 1 else HERE / "server.py"
+_DEFAULT_MCP_CLIENT = HERE.parents[1] / "tools" / "mcp_client.py" if len(HERE.parents) > 1 else HERE / "mcp_client.py"
+_DEFAULT_GATES = HERE.parents[2] / "guardrails" / "gates.yaml" if len(HERE.parents) > 2 else HERE / "gates.yaml"
 LINEAR_API = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"
 READY_LABEL = "ready-for-agent"
@@ -125,6 +129,9 @@ ALLOWED_ACTOR_IDS = {a.strip() for a in cfg("ALLOWED_ACTOR_IDS").split(",") if a
 KINDSLIB_PATH = Path(cfg("FAMILIAR_KINDSLIB", str(_DEFAULT_KINDSLIB))).expanduser()
 KINDS_PATH = Path(cfg("FAMILIAR_KINDS", str(_DEFAULT_KINDS))).expanduser()
 GUARDRAILS_DIR = Path(cfg("AGENT_GUARDRAILS", str(_DEFAULT_AGENT_GUARDRAILS))).expanduser()
+TOOL_SERVER_PATH = Path(cfg("FAMILIAR_TOOL_SERVER", str(_DEFAULT_TOOL_SERVER))).expanduser()
+MCP_CLIENT_PATH = Path(cfg("FAMILIAR_MCP_CLIENT", str(_DEFAULT_MCP_CLIENT))).expanduser()
+GATES_PATH = Path(cfg("FAMILIAR_GATES", str(_DEFAULT_GATES))).expanduser()
 # Comment markers and model signals come from the shared resolver; these are fallbacks.
 CLAIM_MARKER = "<!-- agent:claim -->"
 RESULT_MARKER = "<!-- agent:result -->"
@@ -217,6 +224,64 @@ def load_kindslib():
 def load_kinds():
     """The shared kinds.yaml, validated; an invalid file raises KindsError."""
     return load_kindslib().Kinds.from_file(KINDS_PATH)
+
+
+# ---------- the shared tool server (LAG-1290, ADR 0003) ----------
+
+_mcp_client = {"value": None}
+
+
+def load_mcp_client():
+    """Load Heim/agents/tools/mcp_client.py by path, like the shared resolver."""
+    if _mcp_client["value"] is not None:
+        return _mcp_client["value"]
+    path = MCP_CLIENT_PATH
+    if not path.is_file():
+        raise RuntimeError(f"shared MCP client not found: {path}")
+    spec = importlib.util.spec_from_file_location("heim_mcp_client", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load the shared MCP client: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(spec.name, None)
+        raise
+    _mcp_client["value"] = module
+    return module
+
+
+def tool_server_env():
+    """The tool server inherits this env; the Linear token stays in memory only."""
+    env = dict(os.environ)
+    if token_state.get("access"):
+        env["LINEAR_ACCESS_TOKEN"] = token_state["access"]
+    return env
+
+
+def open_tool_client(plan):
+    """One MCP server for this Errand, fixed to its issue and Gates."""
+    mcp = load_mcp_client()
+    argv = [sys.executable, str(TOOL_SERVER_PATH),
+            "--issue", plan.issue.get("id") or "",
+            "--identifier", plan.identifier,
+            "--gates", str(GATES_PATH),
+            "--linear-url", LINEAR_API]
+    if plan.extra_gates:
+        argv += ["--extra-gates", ",".join(plan.extra_gates)]
+    client = mcp.MCPClient(argv, env=tool_server_env(), log=log)
+    client.start()
+    return client
+
+
+def ollama_tool_specs(tools):
+    """MCP tool listings as Ollama function specs; each description is the instruction."""
+    return [{"type": "function", "function": {
+        "name": tool.get("name", ""),
+        "description": tool.get("description", ""),
+        "parameters": tool.get("inputSchema") or {"type": "object", "properties": {}}}}
+        for tool in tools]
 
 
 def label_names(issue):
@@ -465,7 +530,8 @@ ISSUE_UPDATE_M = """mutation($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) { success } }"""
 LABEL_CREATE_M = """mutation($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) {
   success issueLabel { id } } }"""
-# LAG-1289: one read for the Errand start gate, and the comment/label writes after it.
+# LAG-1289: one read for the Errand start gate. LAG-1290: the writes go through
+# the shared tool server, so only the state updates below still use this client.
 ERRAND_ISSUE_Q = """query($id: String!) { issue(id: $id) {
   id identifier title description url
   state { type name }
@@ -474,12 +540,6 @@ ERRAND_ISSUE_Q = """query($id: String!) { issue(id: $id) {
   team { id
     labels(first: 100) { nodes { id name } }
     states(first: 100) { nodes { id name } } } } }"""
-COMMENTS_Q = """query($id: String!) { issue(id: $id) {
-  comments(last: 100) { nodes { body } } } }"""
-COMMENT_CREATE_M = """mutation($input: CommentCreateInput!) {
-  commentCreate(input: $input) { success } }"""
-DOCUMENT_CREATE_M = """mutation($input: DocumentCreateInput!) {
-  documentCreate(input: $input) { success document { id slugId url } } }"""
 
 
 def actor_id(event):
@@ -524,9 +584,9 @@ class ErrandOutcome:
     url: str = ""
 
 
-def errand_chat(messages):
-    """The model seam for an Errand: one answer, no tools."""
-    return ollama_chat(messages, []).get("content") or ""
+def errand_chat(messages, tools=None):
+    """The model seam for an Errand: one call with the shared server's tools."""
+    return ollama_chat(messages, tools or [])
 
 
 def build_errand_prompt(plan, guardrails, kind=None):
@@ -534,8 +594,14 @@ def build_errand_prompt(plan, guardrails, kind=None):
     kinds = [kind] if kind is not None else [k for k in plan.kinds if not k.is_dev]
     parts = ["""You are Familiar, Alex's on-demand agent. Work this Errand for information.
 There is no repo and no code: do not write files, run shell commands or change anything.
-Never send, publish, contact anyone, spend money or write secrets. You have no web
-tool yet, so work from the issue text and what you already know."""]
+Never send, publish, contact anyone, spend money or write secrets.
+
+You have tools from the shared Heim tool server. Each tool's description is its
+instruction. Use web_search and web_fetch for facts that may have changed, and
+give every source its URL and date. The server fixes which issue you work and
+enforces the Gates, so a refused call is a rule, not a prompt to work around.
+Do not post comments or labels yourself: reply with the Result comment body and
+Familiar posts it through the server."""]
     if guardrails:
         parts.append("## Guardrails (Heim/guardrails)\n" + guardrails)
     for work in kinds:
@@ -612,7 +678,12 @@ def _errand_sections(sections):
 
 
 class LinearTracker:
-    """The Errand writes: claim, Result comment, labels, Document. Gates stay here."""
+    """The Errand's state changes only (LAG-1290).
+
+    Comments, labels and Documents go through the shared tool server, which
+    enforces the Gates. The claim lock stays here: it is the agent's own move,
+    never a tool the model can call.
+    """
 
     def __init__(self, gql=None):
         self.gql = gql or linear_gql
@@ -628,32 +699,6 @@ class LinearTracker:
                   ((team.get("states") or {}).get("nodes") or [])}
         return team_id, labels, states
 
-    def _current_label_ids(self, issue):
-        return [node.get("id") for node in
-                ((issue.get("labels") or {}).get("nodes") or []) if node.get("id")]
-
-    def _ensure_label(self, team_id, labels, name):
-        if labels.get(name):
-            return labels[name]
-        data = self.gql(LABEL_CREATE_M, {"input": {"teamId": team_id, "name": name}}) or {}
-        result = data.get("issueLabelCreate") or {}
-        label = result.get("issueLabel") or {}
-        if not result.get("success") or not label.get("id"):
-            raise RuntimeError(f"could not find or create the label {name}")
-        labels[name] = label["id"]
-        return label["id"]
-
-    def _comments(self, issue_id):
-        data = self.gql(COMMENTS_Q, {"id": issue_id}) or {}
-        nodes = (((data.get("issue") or {}).get("comments") or {}).get("nodes") or [])
-        return [node.get("body") or "" for node in nodes]
-
-    def _comment_once(self, issue, marker, body):
-        if any(marker in text for text in self._comments(issue["id"])):
-            return False
-        self.gql(COMMENT_CREATE_M, {"input": {"issueId": issue["id"], "body": body}})
-        return True
-
     def _update(self, issue_id, state_id=None, label_ids=None):
         inputs = {}
         if state_id:
@@ -666,68 +711,33 @@ class LinearTracker:
         if not (data.get("issueUpdate") or {}).get("success"):
             raise RuntimeError(f"Linear refused the update of {issue_id}")
 
-    def claim(self, issue, marker, kind=""):
-        """Move an Errand to In Progress and leave the claim comment (claim lock)."""
+    def _state(self, issue, name):
         _team_id, _labels, states = self._meta(issue)
-        state_id = states.get(LINEAR_PROGRESS_STATE)
+        state_id = states.get(name)
         if not state_id:
-            raise RuntimeError(f"Linear state {LINEAR_PROGRESS_STATE!r} not found")
+            raise RuntimeError(f"Linear state {name!r} not found")
         self._update(issue["id"], state_id=state_id)
-        self._comment_once(
-            issue, marker,
-            f"{marker}\nFamiliar is working this Errand as {kind or 'an Errand'}.")
-        return True
 
-    def result(self, issue, marker, body, label=DONE_LABEL):
-        """One Result comment, then `agent:done`. Kind labels are never removed."""
-        team_id, labels, _states = self._meta(issue)
-        done_id = self._ensure_label(team_id, labels, label)
-        current = self._current_label_ids(issue)
-        current.append(done_id)
-        # Comment first: a failed label write leaves the issue In Progress, so the
-        # claim lock stops a second Result comment (never two).
-        posted = self._comment_once(issue, marker, f"{marker}\n{body}")
-        if posted:
-            self._update(issue["id"], label_ids=list(dict.fromkeys(current)))
-        return posted
+    def claim_state(self, issue):
+        """Move an Errand to In Progress before any work (claim lock)."""
+        self._state(issue, LINEAR_PROGRESS_STATE)
 
-    def needs_info(self, issue, marker, body, label=NEEDS_INFO_LABEL):
-        """Post the exact questions, add `needs-info`, move back to Todo."""
-        team_id, labels, states = self._meta(issue)
-        label_id = self._ensure_label(team_id, labels, label)
-        current = self._current_label_ids(issue)
-        current.append(label_id)
-        posted = self._comment_once(issue, marker, f"{marker}\n{body}")
-        self._update(issue["id"], state_id=states.get(LINEAR_TODO_STATE),
-                     label_ids=list(dict.fromkeys(current)))
-        return posted
-
-    def document(self, issue, title, content):
-        """One Linear Document for long Errand output; return its URL."""
-        data = self.gql(DOCUMENT_CREATE_M, {"input": {
-            "issueId": issue["id"], "title": title, "content": content}}) or {}
-        result = data.get("documentCreate") or {}
-        document = result.get("document") or {}
-        if not result.get("success"):
-            raise RuntimeError("Linear refused the document")
-        url = document.get("url") or (
-            f"https://linear.app/lage/document/{document['slugId']}"
-            if document.get("slugId") else "")
-        if not url:
-            raise RuntimeError("Linear returned no document URL")
-        return url
+    def todo_state(self, issue):
+        """Move an Errand back to Todo after questions."""
+        self._state(issue, LINEAR_TODO_STATE)
 
 
 class Errand:
-    """One Errand: claim, read-only model calls, one Result comment, agent:done."""
+    """One Errand: claim, tool-using model calls, one Result comment, agent:done."""
 
-    def __init__(self, chat, tracker, guardrails_dir,
+    def __init__(self, chat, tracker, guardrails_dir, tool_client=None,
                  claim_marker=CLAIM_MARKER, result_marker=RESULT_MARKER,
                  done_label=DONE_LABEL, needs_info_marker=NEEDS_INFO_MARKER,
                  needs_info_label=NEEDS_INFO_LABEL, log_fn=log):
         self.chat = chat
         self.tracker = tracker
         self.guardrails_dir = Path(guardrails_dir).expanduser()
+        self.tool_client = tool_client
         self.claim_marker = claim_marker
         self.result_marker = result_marker
         self.done_label = done_label
@@ -745,6 +755,42 @@ class Errand:
             parts.append(f"### {name}.md\n" + clip(path.read_text(errors="replace"), 8000))
         return "\n\n".join(parts)
 
+    def _model_text(self, client, tools, prompt, plan):
+        """One Kind of work: the model may call the server's tools, then answer."""
+        messages = [{"role": "user", "content": prompt}]
+        turns = max(1, int(plan.budget.get("max_turns") or 12))
+        last = ""
+        for _ in range(turns):
+            msg = self.chat(messages, tools)
+            if isinstance(msg, str):
+                msg = {"content": msg}
+            calls = msg.get("tool_calls") or []
+            text = (msg.get("content") or "").strip()
+            assistant = {"role": "assistant", "content": msg.get("content") or ""}
+            if calls:
+                assistant["tool_calls"] = calls
+            messages.append(assistant)
+            if not calls:
+                return text
+            if text:
+                last = text
+            for call in calls:
+                function = call.get("function") or {}
+                name = function.get("name") or ""
+                args = function.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                try:
+                    result = client.call_tool(name, args)
+                except Exception as e:          # a refusal is feedback, not a crash
+                    result = f"Refused or failed: {e}"
+                messages.append({"role": "tool", "tool_name": name,
+                                 "content": clip(result, 30000)})
+        return last
+
     def _fail(self, outcome, reason):
         outcome.reason = reason
         self.log(f"errand {outcome.ticket}: {reason}")
@@ -759,59 +805,78 @@ class Errand:
             guardrails = self.guardrails(plan)
         except RuntimeError as e:
             return self._fail(outcome, str(e))
+        client = self.tool_client
+        own_client = client is None
         try:
-            self.tracker.claim(plan.issue, self.claim_marker, label)
-        except Exception as e:
-            return self._fail(outcome, f"could not claim the issue: {e}")
-        sections, documents, questions = [], [], []
-        for kind in kinds:                       # Queue order, one call per Kind
-            prompt = build_errand_prompt(plan, guardrails, kind)
+            if client is None:
+                client = open_tool_client(plan)
             try:
-                text = self.chat([{"role": "user", "content": prompt}])
+                tools = ollama_tool_specs(client.list_tools())
+                self.tracker.claim_state(plan.issue)
+                client.call_tool("linear_comment", {
+                    "body": f"{self.claim_marker}\n"
+                            f"Familiar is working this Errand as {label}."})
             except Exception as e:
-                return self._fail(outcome, f"the model failed: {e}")
-            body, document, needs_info = parse_errand_output(text)
-            if needs_info:
+                return self._fail(outcome, f"could not claim the issue: {e}")
+            sections, documents, questions = [], [], []
+            for kind in kinds:                   # Queue order, one call per Kind
+                prompt = build_errand_prompt(plan, guardrails, kind)
+                try:
+                    text = self._model_text(client, tools, prompt, plan)
+                except Exception as e:
+                    return self._fail(outcome, f"the model failed: {e}")
+                body, document, needs_info = parse_errand_output(text)
+                if needs_info:
+                    if not body:
+                        return self._fail(
+                            outcome,
+                            "the model asked for information but asked no questions")
+                    questions.append((kind, body))
+                    break
                 if not body:
-                    return self._fail(
-                        outcome, "the model asked for information but asked no questions")
-                questions.append((kind, body))
-                break
-            if not body:
+                    return self._fail(outcome, "the model returned no Result comment")
+                sections.append((kind, body))
+                if document:
+                    documents.append((kind, document))
+
+            if questions:
+                body = _errand_sections(list(sections) + questions)
+                try:
+                    client.call_tool("linear_comment", {
+                        "body": f"{self.needs_info_marker}\n{body}"})
+                    client.call_tool("linear_label_add", {
+                        "label": self.needs_info_label})
+                    self.tracker.todo_state(plan.issue)
+                except Exception as e:
+                    return self._fail(outcome, f"could not post the questions: {e}")
+                outcome.status = "needs-info"
+                outcome.reason = "questions posted"
+                return outcome
+            if not sections:
                 return self._fail(outcome, "the model returned no Result comment")
-            sections.append((kind, body))
-            if document:
-                documents.append((kind, document))
 
-        if questions:
-            body = _errand_sections(list(sections) + questions)
+            body = _errand_sections(sections)
+            if documents:
+                title = clip(f"{plan.identifier}: {plan.title} - long output", 200)
+                content = "\n\n".join(f"## {kind.label}\n\n{text}"
+                                      for kind, text in documents)
+                try:
+                    url = client.call_tool("linear_document", {
+                        "title": title, "content": content})
+                except Exception as e:
+                    return self._fail(
+                        outcome, f"could not create the Linear Document: {e}")
+                body += f"\n\nLong output: [{title}]({url})"
             try:
-                self.tracker.needs_info(
-                    plan.issue, self.needs_info_marker, body, self.needs_info_label)
+                client.call_tool("result_comment", {"body": body})
             except Exception as e:
-                return self._fail(outcome, f"could not post the questions: {e}")
-            outcome.status = "needs-info"
-            outcome.reason = "questions posted"
+                return self._fail(
+                    outcome, f"could not post the Result comment: {e}")
+            outcome.status = "done"
             return outcome
-        if not sections:
-            return self._fail(outcome, "the model returned no Result comment")
-
-        body = _errand_sections(sections)
-        if documents:
-            title = clip(f"{plan.identifier}: {plan.title} - long output", 200)
-            content = "\n\n".join(f"## {kind.label}\n\n{text}"
-                                  for kind, text in documents)
-            try:
-                url = self.tracker.document(plan.issue, title, content)
-            except Exception as e:
-                return self._fail(outcome, f"could not create the Linear Document: {e}")
-            body += f"\n\nLong output: [{title}]({url})"
-        try:
-            self.tracker.result(plan.issue, self.result_marker, body, self.done_label)
-        except Exception as e:
-            return self._fail(outcome, f"could not post the Result comment: {e}")
-        outcome.status = "done"
-        return outcome
+        finally:
+            if own_client and client is not None:
+                client.close()
 
 
 def errand_issue(issue_ref):
@@ -829,7 +894,7 @@ def errand_refusal(skip):
     return f"I did not start: {skip}."
 
 
-def start_errand(sid, issue_ref, post=None, chat=None):
+def start_errand(sid, issue_ref, post=None, chat=None, tool_client=None):
     """Handle a non-dev Kind label. Return True when handled, None for a dev Ticket."""
     post = post or post_activity
     try:
@@ -849,7 +914,8 @@ def start_errand(sid, issue_ref, post=None, chat=None):
                            "I did not start."})
         return True
     if resolution.ok and not resolution.plan.is_dev:
-        run_errand(sid, resolution.plan, post=post, chat=chat)
+        run_errand(sid, resolution.plan, post=post, chat=chat,
+                   tool_client=tool_client)
         return True
     if resolution.ok:
         return None                          # a dev Ticket keeps the dev flow
@@ -857,11 +923,12 @@ def start_errand(sid, issue_ref, post=None, chat=None):
     return True
 
 
-def run_errand(sid, plan, post=None, chat=None):
+def run_errand(sid, plan, post=None, chat=None, tool_client=None):
     """Run one Errand and tell the Linear session how it ended."""
     post = post or post_activity
     try:
         errand = Errand(chat or errand_chat, LinearTracker(), GUARDRAILS_DIR,
+                        tool_client=tool_client,
                         log_fn=lambda *a: log(f"session {sid[:8]}:", *a))
         outcome = errand.run(plan)
     except Exception as e:
@@ -1909,7 +1976,7 @@ def familiar_is_app_user(event):
     return bool(app_user) and app_user == familiar_user_id()
 
 
-def new_session(sid, event, post=None, chat=None):
+def new_session(sid, event, post=None, chat=None, tool_client=None):
     """Start gates + router. Return True when the dev loop may run."""
     post = post or post_activity
     session = event.get("agentSession") or {}
@@ -1942,8 +2009,9 @@ def new_session(sid, event, post=None, chat=None):
     if not ALLOWED_ACTOR_IDS:
         log(f"session {sid[:8]}: ALLOWED_ACTOR_IDS empty - actor gate off (actor={who!r})")
     issue_ref = issue.get("id") or issue.get("identifier")
-    # LAG-1289: a non-dev Kind label is an Errand and never starts a Work copy.
-    if start_errand(sid, issue_ref, post=post, chat=chat):
+    # LAG-1289/1290: a non-dev Kind label is an Errand and never starts a Work copy.
+    if start_errand(sid, issue_ref, post=post, chat=chat,
+                    tool_client=tool_client):
         return False
     repo, refusal = start_gate_and_route(issue_ref)
     if refusal:
