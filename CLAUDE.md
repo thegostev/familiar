@@ -13,10 +13,10 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
 - Secrets are only in `~/.secrets/familiar.env`. Never create `.env` in this folder.
 - Scripts that change files support `--dry-run` (see `bin/migrate.sh`).
 - Familiar must never be listed in the shared Registry.
-- Guides and rules live in the shared `../guides/` next to the Registry (ADR 0006), read by
-  both Familiar and Nightly. They stay ≤40 lines. Language rules go in a Stack guide,
-  cross-language rules in `rules.md`. Stack detection and setup live in `stack.py` and the
-  Scripts `bin/detect-stack` and `bin/setup-worktree`.
+- Guides live in the shared `../guides/` next to the Registry (ADR 0006), read by both
+  Familiar and Nightly. They stay ≤40 lines. Language rules go in a Stack guide; the
+  cross-language dev rules are `Heim/guardrails/dev.md`. Stack detection and setup live in
+  `stack.py` and the Scripts `bin/detect-stack` and `bin/setup-worktree`.
 - `load_guide` accepts only the names in `GUIDES` (`tdd`, `debug`, `heim`, `split`); Stack
   guides are injected by `prepare_stack` and never loaded by name (ADR 0010).
 - The system prompt holds at most six Guardrails and the three `ask_user` cases. Every tool
