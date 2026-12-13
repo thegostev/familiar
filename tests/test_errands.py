@@ -273,6 +273,24 @@ def test_long_output_goes_to_a_document_linked_from_the_comment(srv, linear):
     assert "Long output: [" in linear.result_comments()[0]
 
 
+def test_a_freestyle_errand_starts_the_comment_with_what_i_chose_and_why(srv, monkeypatch):
+    fake = FakeLinear(errand_issue(labels=("agent:freestyle",)))
+    monkeypatch.setattr(srv, "linear_gql", fake)
+    chat = ScriptedChat(
+        "What I chose and why: the two risks are the only urgent part.\n\n"
+        "**Verdict:** Handle the risks first.\n"
+        "- Risk one is real (2026-03-14, example.com).\n\n"
+        "**Gaps / assumptions:**\n- Not verified: cost.\n- Assumed: deadline.")
+
+    handled, posted, client = run_errand(srv, fake, chat)
+    assert handled is False
+    prompt = chat.requests[0][0]["content"]
+    assert "Start with: What I chose and why" in prompt
+    assert 'Begin the comment with "What I chose and why"' in prompt
+    result = fake.result_comments()[0]
+    assert result.split("\n", 1)[1].startswith("What I chose and why")
+
+
 def test_the_prompt_carries_the_kind_blocks_guardrails_and_issue(srv, linear):
     chat = ScriptedChat("**Verdict:** Done.")
     run_errand(srv, linear, chat)

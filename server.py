@@ -627,8 +627,18 @@ Stop and ask instead of answering when: %s.
 To ask, put %s on its own first line, then the comment body: the exact
 questions (and, for outcome/explore, what the first pass found).""" % (
             "; ".join(stop_rules), NEEDS_INFO_SIGNAL))
+    opening = next((block.start_with for work in kinds for block in work.blocks
+                    if block.start_with), "")
+    if opening:
+        lead = (f'Begin the comment with "{opening}" as its first line, then '
+                "your choice on the same line, then this shape:\n\n")
+        closing = ("no preamble beyond that opening line, no title above "
+                   "the verdict.")
+    else:
+        lead = ""
+        closing = "no preamble, no title above the verdict."
     parts.append("""## Output
-Post exactly one Result comment in this shape:
+%sPost exactly one Result comment in this shape:
 
 **Verdict:** one line with the bottom line.
 - 3 to 5 bullets with the facts that matter to Alex.
@@ -639,8 +649,7 @@ If the full answer is longer than that shape, keep the comment short and put the
 long Markdown after a line containing only %s; Familiar adds it to a Linear
 Document and links it from the comment.
 
-Reply with the comment body only: no preamble, no title above the verdict.""" %
-                 DOCUMENT_SIGNAL)
+Reply with the comment body only: %s""" % (lead, DOCUMENT_SIGNAL, closing))
     return "\n\n".join(parts)
 
 
