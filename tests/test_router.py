@@ -20,6 +20,18 @@ def test_no_ready_label_refuses(srv, reg, monkeypatch):
     assert repo is None and "ready-for-agent" in refusal
 
 
+@pytest.mark.parametrize("label", ["ready-for-agent", "agent:dev"])
+def test_each_dev_label_starts_the_run(srv, reg, monkeypatch, label):
+    monkeypatch.setattr(srv, "linear_gql", gql_with([label, "repo:b"], "p1"))
+    assert srv.start_gate_and_route("LAG-1") == ("b", None)
+
+
+def test_agent_infra_is_not_a_dev_label(srv, reg, monkeypatch):
+    monkeypatch.setattr(srv, "linear_gql", gql_with(["agent-infra", "repo:b"], "p1"))
+    repo, refusal = srv.start_gate_and_route("LAG-1")
+    assert repo is None and "ready-for-agent" in refusal
+
+
 def test_repo_label_wins_over_project(srv, reg, monkeypatch):
     monkeypatch.setattr(srv, "linear_gql", gql_with(["ready-for-agent", "repo:b"], "p1"))
     assert srv.start_gate_and_route("LAG-1") == ("b", None)

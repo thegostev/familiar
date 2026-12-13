@@ -3,7 +3,7 @@
 
 Flow:
   Linear (delegate / @mention) --webhook--> Tailscale Funnel --> bin/run.sh --> this server (:3000)
-  -> start gates (signature, actor, ready-for-agent label)
+  -> start gates (signature, actor, ready-for-agent or agent:dev label)
   -> router picks the repo from the shared Registry (repo: label, then Linear project)
   -> tool loop with Ollama: explore, edit, run checks, compact history when needed
   -> PR gate (checks pass, diff size, protected paths) -> draft PR. You review and merge.
@@ -45,6 +45,9 @@ _DEFAULT_GUIDES = HERE.parents[2] / "agents" / "guides" if len(HERE.parents) > 2
 LINEAR_API = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"
 READY_LABEL = "ready-for-agent"
+# `agent:dev` is the new name, accepted as an alias until the Linear rename (LAG-1292, ADR 0001).
+READY_LABEL_ALIASES = ("agent:dev",)
+READY_LABELS = (READY_LABEL, *READY_LABEL_ALIASES)
 REPO_LABEL_PREFIX = "repo:"
 DEFAULT_PROTECTED = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/"]
 RULE_FILES = ["AGENTS.md", "CLAUDE.md"]
@@ -405,8 +408,9 @@ def start_gate_and_route(issue_ref):
     """Return (repo, refusal). A refusal stops the run before any work starts."""
     issue = (linear_gql(ISSUE_Q, {"id": issue_ref}) or {}).get("issue") or {}
     labels = {n["name"] for n in (issue.get("labels") or {}).get("nodes", [])}
-    if READY_LABEL not in labels:
-        return None, (f"I did not start. Add the label `{READY_LABEL}` when the issue is ready, "
+    if not labels.intersection(READY_LABELS):
+        aliases = " or ".join(f"`{name}`" for name in READY_LABELS)
+        return None, (f"I did not start. Add the label {aliases} when the issue is ready, "
                       "then mention me again.")
     for lab in sorted(labels):
         if lab.startswith(REPO_LABEL_PREFIX):
@@ -823,7 +827,7 @@ def familiar_user_id():
 
 
 def sub_ticket_label_ids(state, team):
-    """Ids of ready-for-agent and repo:<name> for the team; create a missing label."""
+    """Ids of the canonical ready label and repo:<name> for the team; create a missing label."""
     nodes = (team.get("labels") or {}).get("nodes") or []
     by_name = {n.get("name"): n.get("id") for n in nodes}
     wanted = [READY_LABEL]
