@@ -1,7 +1,7 @@
 """M5 (Sub-tickets, ADR 0007/0012): splitting, limits and the actor exception.
 
 A Sub-ticket is created by the server, never by free text: the tool takes only a
-title and a description, and the server adds the parent, `ready-for-agent`, the
+title and a description, and the server adds the parent, `agent:dev`, the
 repo label, the project and the delegation. Depth is 1 and at most 5 children
 per parent. Familiar's own delegation passes the actor gate only when the
 session's parent Ticket was itself delegated by an allowlisted actor.
@@ -49,7 +49,7 @@ class FakeLinear:
 
 
 def issue_info(parent=None, children=0, project="proj-1", team="team-1",
-               labels=("ready-for-agent", "repo:demo")):
+               labels=("agent:dev", "repo:demo")):
     return {"issue": {
         "id": "parent-id", "identifier": "LAG-1", "title": "Parent",
         "team": {"id": team, "labels": {"nodes": [
@@ -97,13 +97,13 @@ def test_create_sets_parent_labels_project_and_delegate(srv, state, linear, appr
     assert inp["title"] == "Add parser"
     # ADR 0007 verified delegation through issueUpdate, so it is a second step.
     assert linear.delegations == [{"id": "new-id", "delegateId": "fam-user"}]
-    assert "id-ready-for-agent" in inp["labelIds"]
+    assert "id-agent:dev" in inp["labelIds"]
     assert "id-repo:demo" in inp["labelIds"]
     assert state["sub_tickets"][0]["identifier"] == "LAG-2"
 
 
 def test_create_makes_a_missing_repo_label(srv, state, linear, approvals):
-    linear.issue = issue_info(labels=("ready-for-agent",))
+    linear.issue = issue_info(labels=("agent:dev",))
     srv.tool_create_sub_ticket(state, "Add parser", "Acceptance: x\nFiles: a.py")
     assert linear.labels_created == ["repo:demo"]
     assert "new-repo:demo" in linear.created[0]["labelIds"]

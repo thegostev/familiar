@@ -7,7 +7,7 @@ through them.
 
 1. Cut the Ticket into slices that each fit the limit alone and can pass checks.
 2. Call `create_sub_ticket(title, description)` once per slice. The server sets
-   the parent, `ready-for-agent`, the repo label, the project and the delegate;
+   the parent, `agent:dev`, the repo label, the project and the delegate;
    you write only the title and the description.
 3. Then call `finish`. Do not do the slices here and do not open a PR.
 

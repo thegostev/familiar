@@ -7,6 +7,12 @@ def test_session_round_trip(srv, tmp_path, monkeypatch):
     assert srv.sessions["abc-123"]["repo"] == "demo"
 
 
+def test_dev_rules_come_from_the_shared_guardrails_folder(srv):
+    from pathlib import Path
+    assert Path(srv.RULES_PATH) == Path(srv.GUARDRAILS_DIR) / "dev.md"
+    assert "Keep changes small" in Path(srv.RULES_PATH).read_text()
+
+
 def test_system_prompt_lists_registry_and_rules(srv, monkeypatch, tmp_path):
     rules = tmp_path / "rules.md"
     rules.write_text("- Use pathlib.")

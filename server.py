@@ -3,7 +3,7 @@
 
 Flow:
   Linear (delegate / @mention) --webhook--> Tailscale Funnel --> bin/run.sh --> this server (:3000)
-  -> start gates (signature, actor, ready-for-agent or agent:dev label)
+  -> start gates (signature, actor, agent:dev label)
   -> a non-dev agent:<kind> label is an Errand (LAG-1289): the shared kinds.yaml
      picks the Blocks, one read-only model call runs them, and the issue gets one
      Result comment plus agent:done (or questions plus needs-info). No Work copy, no PR.
@@ -57,10 +57,8 @@ _DEFAULT_MCP_CLIENT = HERE.parents[1] / "tools" / "mcp_client.py" if len(HERE.pa
 _DEFAULT_GATES = HERE.parents[2] / "guardrails" / "gates.yaml" if len(HERE.parents) > 2 else HERE / "gates.yaml"
 LINEAR_API = "https://api.linear.app/graphql"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"
-READY_LABEL = "ready-for-agent"
-# `agent:dev` is the new name, accepted as an alias until the Linear rename (LAG-1292, ADR 0001).
-READY_LABEL_ALIASES = ("agent:dev",)
-READY_LABELS = (READY_LABEL, *READY_LABEL_ALIASES)
+# The dev Kind label (ADR 0001, LAG-1292). Matched exactly, never by substring.
+READY_LABEL = "agent:dev"
 REPO_LABEL_PREFIX = "repo:"
 DEFAULT_PROTECTED = [".github/", ".env", ".secrets", ".venv/", "venv/", "node_modules/"]
 RULE_FILES = ["AGENTS.md", "CLAUDE.md"]
@@ -118,17 +116,18 @@ OLLAMA_NUM_CTX = int(cfg("OLLAMA_NUM_CTX", "1048576"))
 WORK_ROOT = Path(cfg("WORK_ROOT", "~/familiar-work")).expanduser()
 FAMILIAR_EMAIL = cfg("FAMILIAR_EMAIL", "fam@thegostev.com")
 STATE_DIR = Path(cfg("STATE_DIR", "~/Library/Application Support/familiar")).expanduser()
-# ADR 0006/0010: Guides live here, not in Heim skills; a Stack guide is injected by
-# language and never loaded by name. `split` joins the allowlist with Sub-tickets (ADR 0012).
+# ADR 0006/0010: Guides live here; a Stack guide is injected by language and never
+# loaded by name. `split` joins the allowlist with Sub-tickets (ADR 0012).
 GUIDES_DIR = Path(os.environ.get("FAMILIAR_GUIDES") or ENV.get("FAMILIAR_GUIDES")
                   or str(_DEFAULT_GUIDES)).expanduser()
-RULES_PATH = GUIDES_DIR / "rules.md"
+# LAG-1292: the shared dev rules live with the other Guardrails in Heim/guardrails/dev.md.
+GUARDRAILS_DIR = Path(cfg("AGENT_GUARDRAILS", str(_DEFAULT_AGENT_GUARDRAILS))).expanduser()
+RULES_PATH = GUARDRAILS_DIR / "dev.md"
 GUIDES = {g.strip() for g in cfg("GUIDES", "tdd,debug,heim,split").split(",") if g.strip()}
 ALLOWED_ACTOR_IDS = {a.strip() for a in cfg("ALLOWED_ACTOR_IDS").split(",") if a.strip()}
 # LAG-1289: an Errand reads the same kinds.yaml, resolver and guardrails as Nightly.
 KINDSLIB_PATH = Path(cfg("FAMILIAR_KINDSLIB", str(_DEFAULT_KINDSLIB))).expanduser()
 KINDS_PATH = Path(cfg("FAMILIAR_KINDS", str(_DEFAULT_KINDS))).expanduser()
-GUARDRAILS_DIR = Path(cfg("AGENT_GUARDRAILS", str(_DEFAULT_AGENT_GUARDRAILS))).expanduser()
 TOOL_SERVER_PATH = Path(cfg("FAMILIAR_TOOL_SERVER", str(_DEFAULT_TOOL_SERVER))).expanduser()
 MCP_CLIENT_PATH = Path(cfg("FAMILIAR_MCP_CLIENT", str(_DEFAULT_MCP_CLIENT))).expanduser()
 GATES_PATH = Path(cfg("FAMILIAR_GATES", str(_DEFAULT_GATES))).expanduser()
@@ -292,7 +291,7 @@ def label_names(issue):
 def has_kind_label(issue):
     """True when the issue carries a non-dev, non-done `agent:<kind>` label."""
     return any(name.startswith("agent:") and name != DONE_LABEL
-               and name not in READY_LABELS for name in label_names(issue))
+               and name != READY_LABEL for name in label_names(issue))
 
 
 # ADR 0010 (M3): a cheap model gets six Guardrails and three questions, no more.
@@ -340,7 +339,7 @@ def system_prompt(state=None):
     rules = RULES_PATH.read_text().strip() if RULES_PATH.exists() else ""
     text = f"{SYSTEM_PROMPT}\n\nRepos you may work on:\n{repos}"
     if rules:
-        text += f"\n\nAlex's coding rules:\n{rules}"
+        text += f"\n\n## Dev rules (Heim/guardrails/dev.md)\n{rules}"
     state = state or {}
     if state.get("stack_guide"):
         text += f"\n\n## Stack guide ({state.get('stack')}) - follow it\n{state['stack_guide']}"
@@ -552,10 +551,9 @@ def start_gate_and_route(issue_ref):
     """Return (repo, refusal). A refusal stops the run before any work starts."""
     issue = (linear_gql(ISSUE_Q, {"id": issue_ref}) or {}).get("issue") or {}
     labels = {n["name"] for n in (issue.get("labels") or {}).get("nodes", [])}
-    if not labels.intersection(READY_LABELS):
-        aliases = " or ".join(f"`{name}`" for name in READY_LABELS)
-        return None, (f"I did not start. Add the label {aliases} when the issue is ready, "
-                      "then mention me again.")
+    if READY_LABEL not in labels:
+        return None, (f"I did not start. Add the label `{READY_LABEL}` when the issue is "
+                      "ready, then mention me again.")
     for lab in sorted(labels):
         if lab.startswith(REPO_LABEL_PREFIX):
             name = lab[len(REPO_LABEL_PREFIX):]
