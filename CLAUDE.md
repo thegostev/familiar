@@ -28,6 +28,9 @@ Docs, ADRs and decisions are one folder up, in the Heim repo: `../docs/adr/`. Wr
 - Sub-tickets are created only through `create_sub_ticket`; the server owns the parent,
   labels, project and delegate, and enforces depth 1 and five per parent (ADR 0012).
   Tests live in `tests/test_subtickets.py`.
+- Errands (a non-dev `agent:<kind>` label) load the shared `Heim/agents/kindslib.py` and
+  `kinds.yaml`, never start a Work copy or a PR, and end with one Result comment plus
+  `agent:done` or questions plus `needs-info`. Tests live in `tests/test_errands.py`.
 
 ## Known gaps
 
