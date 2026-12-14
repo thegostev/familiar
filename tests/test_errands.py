@@ -308,10 +308,11 @@ def test_the_errand_lists_the_server_tools_with_their_instructions(srv, linear):
     chat = ScriptedChat("**Verdict:** Done.")
     _, _, client = run_errand(srv, linear, chat)
 
-    # The model saw the tool list the server returned, instruction included.
+    # The runtime can list all six tools. Only web tools reach the model.
     specs = chat.tools[0]
     names = {spec["function"]["name"] for spec in specs}
-    assert names == {"web_search", "web_fetch", "linear_comment",
+    assert names == {"web_search", "web_fetch"}
+    assert {t["name"] for t in client.list_tools()} == {"web_search", "web_fetch", "linear_comment",
                      "linear_document", "linear_label_add", "result_comment"}
     assert all(spec["function"]["description"].strip() for spec in specs)
     assert [name for name, _ in client.calls][-1] == "result_comment"
@@ -377,3 +378,41 @@ def test_a_dev_ticket_still_uses_the_dev_flow(srv, monkeypatch):
     assert handled is False
     assert started.get("repo") == "demo"
     assert fake.result_comments() == []
+
+
+def test_errand_rejects_another_delegate(srv, linear):
+    linear.issue_data["issue"]["delegate"] = {"id": "other", "name": "Other"}
+    run_errand(srv, linear, ScriptedChat("Never work this"))
+    assert not linear.writes
+
+
+def test_the_model_cannot_post_premature_results(srv, linear):
+    chat = ScriptedChat({"tool_calls": [{"function": {
+        "name": "result_comment", "arguments": {"body": "Premature"}}}]},
+        "**Verdict:** Finished.")
+    run_errand(srv, linear, chat)
+    assert len(linear.result_comments()) == 1
+    assert "Finished" in linear.result_comments()[0]
+    assert linear.updates("stateId")[-1]["stateId"] == "st-todo"
+
+
+def test_tool_loop_exhaustion_never_publishes_a_draft(srv, linear):
+    chat = ScriptedChat(*[{"content": "Still working", "tool_calls": [{"function": {
+        "name": "web_search", "arguments": {"query": "news"}}}]}] * 40)
+    run_errand(srv, linear, chat)
+    assert not linear.result_comments()
+
+
+def test_tool_server_gets_configured_key_but_repo_commands_do_not(srv, monkeypatch):
+    monkeypatch.setattr(srv.os, "environ", {})
+    monkeypatch.setattr(srv, "OLLAMA_API_KEY", "from-config")
+    monkeypatch.setitem(srv.token_state, "access", "current-token")
+    monkeypatch.setenv("LINEAR_CLIENT_SECRET", "private")
+    env = srv.tool_server_env()
+    assert env.get("OLLAMA_API_KEY") == "from-config"
+    assert env.get("LINEAR_ACCESS_TOKEN") == "current-token"
+    assert "LINEAR_CLIENT_SECRET" not in env
+    assert "OLLAMA_API_KEY" not in srv.os.environ
+    monkeypatch.setenv("OLLAMA_API_KEY", "ambient")
+    assert "OLLAMA_API_KEY" not in srv.clean_env()
+    assert "LINEAR_ACCESS_TOKEN" not in srv.clean_env()

@@ -253,7 +253,9 @@ def load_mcp_client():
 
 def tool_server_env():
     """The tool server inherits this env; the Linear token stays in memory only."""
-    env = dict(os.environ)
+    env = {key: os.environ[key] for key in ("PATH", "LANG") if key in os.environ}
+    if OLLAMA_API_KEY:
+        env["OLLAMA_API_KEY"] = OLLAMA_API_KEY
     if token_state.get("access"):
         env["LINEAR_ACCESS_TOKEN"] = token_state["access"]
     return env
@@ -267,8 +269,7 @@ def open_tool_client(plan):
             "--identifier", plan.identifier,
             "--gates", str(GATES_PATH),
             "--linear-url", LINEAR_API]
-    if plan.extra_gates:
-        argv += ["--extra-gates", ",".join(plan.extra_gates)]
+    argv += plan.server_args("familiar")
     client = mcp.MCPClient(argv, env=tool_server_env(), log=log)
     client.start()
     return client
@@ -551,6 +552,9 @@ def start_gate_and_route(issue_ref):
     """Return (repo, refusal). A refusal stops the run before any work starts."""
     issue = (linear_gql(ISSUE_Q, {"id": issue_ref}) or {}).get("issue") or {}
     labels = {n["name"] for n in (issue.get("labels") or {}).get("nodes", [])}
+    held = labels.intersection({DONE_LABEL, NEEDS_INFO_LABEL, "ready-for-human", "wontfix"})
+    if held:
+        return None, f"I did not start. This issue has {sorted(held)[0]}."
     if READY_LABEL not in labels:
         return None, (f"I did not start. Add the label `{READY_LABEL}` when the issue is "
                       "ready, then mention me again.")
@@ -582,9 +586,9 @@ class ErrandOutcome:
     url: str = ""
 
 
-def errand_chat(messages, tools=None):
+def errand_chat(messages, tools=None, *, timeout=900):
     """The model seam for an Errand: one call with the shared server's tools."""
-    return ollama_chat(messages, tools or [])
+    return ollama_chat(messages, tools or [], timeout=timeout)
 
 
 def build_errand_prompt(plan, guardrails, kind=None):
@@ -614,7 +618,8 @@ Familiar posts it through the server."""]
         parts.append("## Issue brief note\n" + plan.note)
     parts.append(f"## Issue {plan.identifier}: {plan.title}\n\n"
                  + (clip(plan.description, 20000) or "(the issue has no description)"))
-    stop_rules = [name.replace("_", " ") for name in plan.stop_and_ask]
+    stop_rules = [("confidence below 0.6" if name == "confidence_below_0_6"
+                   else name.replace("_", " ")) for name in plan.stop_and_ask]
     if stop_rules:
         parts.append("""## Stop and ask
 Stop and ask instead of answering when: %s.
@@ -766,9 +771,15 @@ class Errand:
         """One Kind of work: the model may call the server's tools, then answer."""
         messages = [{"role": "user", "content": prompt}]
         turns = max(1, int(plan.budget.get("max_turns") or 12))
-        last = ""
+        deadline = time.monotonic() + 60 * plan.budget.get("timeout_min", 20)
         for _ in range(turns):
-            msg = self.chat(messages, tools)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Errand time budget exhausted")
+            if self.chat is errand_chat:
+                msg = self.chat(messages, tools, timeout=min(remaining, 900))
+            else:
+                msg = self.chat(messages, tools)
             if isinstance(msg, str):
                 msg = {"content": msg}
             calls = msg.get("tool_calls") or []
@@ -779,8 +790,6 @@ class Errand:
             messages.append(assistant)
             if not calls:
                 return text
-            if text:
-                last = text
             for call in calls:
                 function = call.get("function") or {}
                 name = function.get("name") or ""
@@ -791,12 +800,14 @@ class Errand:
                     except json.JSONDecodeError:
                         args = {}
                 try:
+                    if name not in ("web_search", "web_fetch"):
+                        raise RuntimeError("Only read-only web tools are available to the model")
                     result = client.call_tool(name, args)
                 except Exception as e:          # a refusal is feedback, not a crash
                     result = f"Refused or failed: {e}"
                 messages.append({"role": "tool", "tool_name": name,
                                  "content": clip(result, 30000)})
-        return last
+        raise RuntimeError("Errand turn budget exhausted before a final answer")
 
     def _fail(self, outcome, reason):
         outcome.reason = reason
@@ -816,9 +827,13 @@ class Errand:
         own_client = client is None
         try:
             if client is None:
-                client = open_tool_client(plan)
+                try:
+                    client = open_tool_client(plan)
+                except Exception as e:
+                    return self._fail(outcome, f"could not open the tool server: {e}")
             try:
-                tools = ollama_tool_specs(client.list_tools())
+                tools = ollama_tool_specs([t for t in client.list_tools()
+                                           if t["name"] in ("web_search", "web_fetch")])
                 self.tracker.claim_state(plan.issue)
                 client.call_tool("linear_comment", {
                     "body": f"{self.claim_marker}\n"
@@ -876,6 +891,8 @@ class Errand:
                 body += f"\n\nLong output: [{title}]({url})"
             try:
                 client.call_tool("result_comment", {"body": body})
+                # Release the claim only after the finish label is in place.
+                self.tracker.todo_state(plan.issue)
             except Exception as e:
                 return self._fail(
                     outcome, f"could not post the Result comment: {e}")
@@ -908,9 +925,14 @@ def start_errand(sid, issue_ref, post=None, chat=None, tool_client=None):
         issue = errand_issue(issue_ref)
     except Exception:
         traceback.print_exc()
-        return None                          # the dev path reports Linear failures
-    if not has_kind_label(issue):
+        post(sid, {"type": "error", "body": "Could not verify the issue or delegation."})
+        return True
+    if not has_kind_label(issue) and READY_LABEL not in label_names(issue):
         return None
+    delegate = (issue.get("delegate") or {}).get("id")
+    if not delegate or delegate != familiar_user_id():
+        post(sid, {"type": "response", "body": "I only work issues delegated to Familiar."})
+        return True
     try:
         kinds = load_kinds()
         resolution = kinds.resolve(issue, agent="familiar")
@@ -960,12 +982,12 @@ def run_errand(sid, plan, post=None, chat=None, tool_client=None):
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
 
-def ollama_chat(messages, tools):
+def ollama_chat(messages, tools, *, timeout=900):
     headers = {"Authorization": f"Bearer {OLLAMA_API_KEY}"} if OLLAMA_API_KEY else {}
     status, data = http_json(f"{OLLAMA_URL}/api/chat", {
         "model": OLLAMA_MODEL, "messages": messages, "tools": tools,
         "stream": False, "think": False, "options": {"num_ctx": OLLAMA_NUM_CTX},
-    }, headers, timeout=900)
+    }, headers, timeout=timeout)
     if status != 200:
         raise RuntimeError(f"Ollama error ({status}): {data.get('error', data)}")
     msg = data.get("message") or {}

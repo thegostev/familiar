@@ -1,6 +1,24 @@
 # Familiar - Linear agent on Ollama
 
-Delegate a Linear issue to **Familiar**, or @mention it. It works on a registered repo and opens a **draft** PR.
+> [!IMPORTANT] Do I have to start it?
+> Once only. Familiar is a launchd service on the Mac mini (`com.thegostev.familiar`). After the first setup it runs on its own and waits for Linear webhooks - you just delegate a Ticket to Familiar.
+> - **First time:** `cd ~/"Documents/Obsidian/Heim/agents/familiar - linear/familiar" && bin/migrate.sh` (installs + starts the job). Full steps: `docs/runbook.md` > First start.
+> - **Is it up?** `curl -s localhost:3000` and `tailscale funnel status`
+> - **(Re)start:** `launchctl kickstart -k gui/$(id -u)/com.thegostev.familiar`
+> - **Stop:** `launchctl bootout gui/$(id -u)/com.thegostev.familiar`
+
+
+Familiar takes issues delegated to its own Linear account.
+The shared `Heim/agents/kinds.yaml` selects job-opening, summarize, research and
+freestyle Blocks. A description can override them under `## Agent brief`.
+The model has read-only web tools. The runtime claims the issue and posts one
+result through Heim MCP. It returns the issue to Todo with `agent:done` or
+`needs-info`. Remove the marker to allow another pass. For web access set
+`OLLAMA_API_KEY` in the service environment. See
+[the Kind guide](../../linear/kinds-yaml-guide.md).
+
+
+Delegate a Linear issue to **Familiar**. For code, add `agent:dev` and select a registered repo. Familiar opens a **draft** PR.
 You review and merge. It never pushes to `main` and never asks you to continue. It asks only
 when the Ticket contradicts the code, access or a secret is missing, or a change would alter
 public behavior the Ticket did not ask for; every other decision appears under Assumptions
@@ -11,7 +29,7 @@ in the PR.
 ```
 Linear --webhook--> Tailscale Funnel --> bin/run.sh (launchd) --> server.py :3000
   start gates: signature, 60 s, actor = Alex (or Familiar under an Alex-delegated parent),
-               label ready-for-agent, repo route
+               label agent:dev, repo route
   router:      label repo:<name>  ->  Linear project  ->  shared Registry
   stack:       worktree + dependencies (venv / node_modules / go mod) + Stack guide
   tool loop:   Ollama + 15 tools in a git worktree under ~/familiar-work
@@ -61,7 +79,7 @@ launchd runs the Python binary directly (macOS privacy blocks a launchd shell fr
 | `open_pull_request` | PR gate, then commit, push, draft PR |
 | `load_guide` | Method Guide from `guides/` (`tdd`, `debug`, `heim`, `split`); Stack guides are injected, not loaded |
 | `record_assumption` | Records an unasked decision for the PR; never stops the loop |
-| `create_sub_ticket` | Adds one Sub-ticket; the server sets parent, `ready-for-agent`, repo label, project and delegate |
+| `create_sub_ticket` | Adds one Sub-ticket; the server sets parent, `agent:dev`, repo label, project and delegate |
 | `ask_user` | Posts one blocking question and stops; the reply resumes the same work copy |
 | `finish` | Summary in Linear; if no PR is open, the server opens a `[WIP]` draft PR |
 
@@ -125,7 +143,7 @@ results. After three compactions the run opens a `[WIP]` PR (ADR 0005, ADR 0011)
 
 When the planned change will not fit `max_changed_lines`, or the PR gate refuses it for
 size, Familiar splits the Ticket instead of asking Alex. `create_sub_ticket(title,
-description)` takes only those two fields: the server sets the parent, `ready-for-agent`,
+description)` takes only those two fields: the server sets the parent, `agent:dev`,
 the repo label, the project and the delegation, so the new ticket starts as its own run.
 The server enforces one level of nesting and at most five Sub-tickets per parent, and
 refuses a duplicate title; a Sub-ticket that needs splitting finishes its slice or records

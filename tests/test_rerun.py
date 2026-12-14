@@ -51,6 +51,10 @@ def test_rerun_branch_never_is_main(srv, state):
 
 def test_new_session_refuses_cleanly_when_start_work_fails(srv, monkeypatch):
     monkeypatch.setattr(srv, "ALLOWED_ACTOR_IDS", set())
+    monkeypatch.setattr(srv, "linear_gql", lambda q, v=None: {"issue": {
+        "labels": {"nodes": [{"name": "agent:dev"}]},
+        "delegate": {"id": "fam-user"}, "state": {"type": "backlog"}}})
+    monkeypatch.setattr(srv, "familiar_user_id", lambda: "fam-user")
     monkeypatch.setattr(srv, "start_gate_and_route", lambda ref: ("demo", None))
     monkeypatch.setattr(srv, "tool_start_work",
                         lambda st, repo: "Could not create work copy: boom")
