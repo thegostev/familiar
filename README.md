@@ -163,7 +163,7 @@ atomically before the delegation.
 |---|---|
 | `FAMILIAR_HOST` | required - Mac mini LocalHostName |
 | `ALLOWED_ACTOR_IDS` | empty = actor gate off. Your Linear user id |
-| `OLLAMA_MODEL` / `OLLAMA_URL` / `OLLAMA_API_KEY` | `deepseek-v4.1-flash:cloud` / `http://localhost:11434` / none |
+| `OLLAMA_MODEL` / `OLLAMA_URL` / `OLLAMA_API_KEY` | `deepseek-v4.1-flash:1214-cloud` / `http://localhost:11434` / none |
 | `OLLAMA_NUM_CTX` | `1048576` (the cloud model's context window) |
 | `MAX_STEPS` / `TURN_TIMEOUT` / `CMD_TIMEOUT` | `150` / `7200` s / `300` s |
 | `COMPACT_AT` / `MAX_COMPACTIONS` | `200000` tokens / `3` per run |
