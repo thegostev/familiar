@@ -2,7 +2,7 @@
 
 
 def test_cloud_model_default(srv):
-    assert srv.OLLAMA_MODEL == "deepseek-v4.1-flash:cloud"
+    assert srv.OLLAMA_MODEL == "deepseek-v4.1-flash:1214-cloud"
 
 
 def test_num_ctx_default_matches_cloud_window(srv):

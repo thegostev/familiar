@@ -108,7 +108,7 @@ WEBHOOK_SECRET = cfg("LINEAR_WEBHOOK_SECRET")
 CLIENT_ID = cfg("LINEAR_CLIENT_ID")
 CLIENT_SECRET = cfg("LINEAR_CLIENT_SECRET")
 OLLAMA_URL = cfg("OLLAMA_URL", "http://localhost:11434").rstrip("/")
-OLLAMA_MODEL = cfg("OLLAMA_MODEL", "deepseek-v4.1-flash:cloud")
+OLLAMA_MODEL = cfg("OLLAMA_MODEL", "deepseek-v4.1-flash:1214-cloud")
 OLLAMA_API_KEY = cfg("OLLAMA_API_KEY")
 # Match the cloud model's context window (1,048,576). With 32768, ADR 0005's
 # 70% limit was ~23k tokens, so Compaction fired constantly.
