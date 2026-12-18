@@ -39,6 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import stack
+from meta_fallback import MetaFallback
 
 HERE = Path(__file__).resolve().parent
 ENV_PATH = Path(os.environ.get("FAMILIAR_ENV", "~/.secrets/familiar.env")).expanduser()
@@ -116,6 +117,8 @@ OLLAMA_NUM_CTX = int(cfg("OLLAMA_NUM_CTX", "1048576"))
 WORK_ROOT = Path(cfg("WORK_ROOT", "~/familiar-work")).expanduser()
 FAMILIAR_EMAIL = cfg("FAMILIAR_EMAIL", "fam@thegostev.com")
 STATE_DIR = Path(cfg("STATE_DIR", "~/Library/Application Support/familiar")).expanduser()
+META_FALLBACK_ENABLED = cfg("META_FALLBACK_ENABLED", "true").lower() in ("true", "1", "yes")
+META_FALLBACK = MetaFallback(STATE_DIR, int(cfg("META_FALLBACK_MAX_CALLS", "30")))
 # ADR 0006/0010: Guides live here; a Stack guide is injected by language and never
 # loaded by name. `split` joins the allowlist with Sub-tickets (ADR 0012).
 GUIDES_DIR = Path(os.environ.get("FAMILIAR_GUIDES") or ENV.get("FAMILIAR_GUIDES")
@@ -983,16 +986,27 @@ THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 
 
 def ollama_chat(messages, tools, *, timeout=900):
+    # The only retry is an inference call; tools are executed afterwards by the
+    # existing loop. Never replay a tool or change its permissions.
+    deadline = time.monotonic() + timeout
     headers = {"Authorization": f"Bearer {OLLAMA_API_KEY}"} if OLLAMA_API_KEY else {}
-    status, data = http_json(f"{OLLAMA_URL}/api/chat", {
-        "model": OLLAMA_MODEL, "messages": messages, "tools": tools,
-        "stream": False, "think": False, "options": {"num_ctx": OLLAMA_NUM_CTX},
-    }, headers, timeout=timeout)
+    try:
+        status, data = http_json(f"{OLLAMA_URL}/api/chat", {
+            "model": OLLAMA_MODEL, "messages": messages, "tools": tools,
+            "stream": False, "think": False, "options": {"num_ctx": OLLAMA_NUM_CTX},
+        }, headers, timeout=timeout)
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        status, data = 503, {"error": "Ollama transport unavailable"}
     if status != 200:
+        remaining = deadline - time.monotonic()
+        if (META_FALLBACK_ENABLED and remaining > 0
+                and status in (408, 429, 500, 502, 503, 504)):
+            log(f"model failover: Ollama HTTP {status} -> Meta")
+            return META_FALLBACK.chat(messages, tools, timeout=remaining)
         raise RuntimeError(f"Ollama error ({status}): {data.get('error', data)}")
     msg = data.get("message") or {}
     msg["content"] = THINK_RE.sub("", msg.get("content") or "").strip()
-    # ADR 0011: Compaction triggers on the prompt token count Ollama reports, not an estimate.
+    # ADR 0011: Compaction triggers on the prompt token count the provider reports.
     msg["prompt_eval_count"] = int(data.get("prompt_eval_count") or 0)
     return msg
 
@@ -1008,7 +1022,7 @@ BLOCKED = [
     r"\.secrets\b", r"familiar\.env", r"repos\.toml", r"linear-ollama-agent",
 ]
 SECRET_KEYS = {"LINEAR_WEBHOOK_SECRET", "LINEAR_CLIENT_ID", "LINEAR_CLIENT_SECRET",
-               "LINEAR_ACCESS_TOKEN", "LINEAR_REFRESH_TOKEN", "OLLAMA_API_KEY", "FAMILIAR_ENV"}
+               "LINEAR_ACCESS_TOKEN", "LINEAR_REFRESH_TOKEN", "OLLAMA_API_KEY", "META_API_KEY", "FAMILIAR_ENV"}
 
 
 def clean_env():
@@ -1923,7 +1937,14 @@ def run_loop(sid, chat=None, post=None, *, max_steps=None, turn_timeout=None, cl
             compactions = int(state.get("compactions") or 0)
             post(sid, {"type": "thought",
                        "body": f"Compacted history ({compactions}/{MAX_COMPACTIONS}) to keep the run in the model's smart zone."})
-        msg = chat(msgs, TOOL_SPECS)
+        if chat is ollama_chat:
+            remaining = turn_timeout - (clock() - started)
+            if remaining <= 0:
+                stop_with_wip(state, sid, post, "the time Budget ran out")
+                return
+            msg = chat(msgs, TOOL_SPECS, timeout=min(remaining, 900))
+        else:
+            msg = chat(msgs, TOOL_SPECS)
         state["prompt_tokens"] = int(msg.get("prompt_eval_count") or 0)
         calls = msg.get("tool_calls") or []
         text = msg.get("content") or ""
