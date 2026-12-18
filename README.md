@@ -186,3 +186,26 @@ never call Ollama or Linear. Add new loop tests there rather than mocking global
 
 `run_command` is a real shell as your macOS user. The blocklist stops mistakes, not a determined model.
 The hard walls are: path jail, the Registry outside the worktree, the PR gate, draft-only PRs, and GitHub-side rules.
+
+### Meta inference fallback
+
+Ollama remains the primary model. On HTTP 408, 429, 500, 502, 503 or 504
+(including connection failure), Familiar can make one Meta Messages API
+request against `https://api.meta.ai/v1/messages`, using
+`muse-ember-1.1` and the existing macOS Keychain service `META_API_KEY`.
+The adapter translates tool declarations, history and results without
+executing tools; the original Loop and Errand Gates remain in charge.
+Both providers share the inference call's wall-clock budget. Bad requests,
+permissions errors and failed Meta calls are not recursively retried.
+
+`META_FALLBACK_ENABLED=false` disables the fallback;
+`META_FALLBACK_MAX_CALLS` sets the persistent daily Meta request cap (default
+30, at most 100); each request is limited to 512 KB and 8192 output tokens.
+This is a usage guard, not a currency estimate. The key is read from Keychain
+only immediately before a fallback, never written into the agent's env file.
+A missing key or invalid ledger refuses the fallback. The shared web tools
+still use Ollama; model failover cannot replace their search/fetch service.
+
+Before enabling unattended use, test Meta Keychain access as the actual
+launchd service account and exercise a supervised read-only request with
+a tool round trip. The included unit tests mock the network and Keychain.
